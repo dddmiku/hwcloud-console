@@ -507,12 +507,14 @@ function renderAccount(a){
         act('run', 'devspace', 'DevSpace') +
         act('run', 'harmony-daily', '鸿蒙浏览') +
         act('run', 'harmony-star-run', '鸿蒙Star') +
+        act('run', 'ai-native-daily', 'AI云原生实践') +
       '</div>' +
       '<div class="act-group">' +
         '<span class="act-label">周常</span>' +
         act('run', 'weekly', '一键周常', 'primary') +
         act('run', 'issue', '提Issue') +
         act('run', 'star', 'Star仓库') +
+        act('run', 'ai-native-weekly', 'AI云原生提Issue') +
       '</div>' +
       '<div class="act-group">' +
         '<span class="act-label">一次性</span>' +
@@ -1160,6 +1162,8 @@ const TASK_LABELS = {
   daily: '一键日常', weekly: '一键周常', sign: '签到', devspace: 'DevSpace',
   lab: '云实验', blog: '发文章', issue: '提Issue', star: 'Star', eventjoin: '活动报名',
   grape: 'Star Grape', ict: 'ICT创新赛',
+  'ai-native-daily': 'AI云原生实践', 'ai-native-weekly': 'AI云原生提Issue',
+  'ai-native-status': 'AI云原生状态',
   keepalive: '保活', 'gallery-publish': '展览馆发布',
 };
 

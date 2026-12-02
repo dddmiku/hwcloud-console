@@ -140,8 +140,21 @@ func toInt(v any) int {
 // 表现成「未进入 Issue 编辑页，会话可能失效」，误导排查。
 // 服务器有 Xvfb（DISPLAY=:99），统一走有头模式。
 func CreateIssue(title, body, template string, headless, dryRun bool) (map[string]any, error) {
+	return CreateIssueInRepo("", title, body, template, headless, dryRun)
+}
+
+// CreateIssueInRepo 同 CreateIssue，但可指定仓库（owner/repo）。
+//
+// repo 为空时用默认仓库（config.GitCodeRepo）。2026-11-27 新增：
+// AI 云原生实践中心的周常任务要求在 Lingxi-HandsOn/PracticeHub 提 Issue，
+// 与默认仓库不同。
+func CreateIssueInRepo(repo, title, body, template string, headless, dryRun bool) (map[string]any, error) {
 	_ = headless
 	headless = false
+	if strings.TrimSpace(repo) == "" {
+		repo = config.GitCodeRepo
+	}
+	issuesNew := "https://gitcode.com/" + repo + "/issues/create"
 	state := config.GitCodeStateFile()
 	if _, err := os.Stat(state); err != nil {
 		return nil, fmt.Errorf("未找到 GitCode 会话，请先运行 `hwcloud login-gitcode`")
@@ -183,7 +196,7 @@ func CreateIssue(title, body, template string, headless, dryRun bool) (map[strin
 	}
 	page.WaitForTimeout(6000)
 
-	if _, err := page.Goto(config.GitCodeIssuesNew, playwright.PageGotoOptions{
+	if _, err := page.Goto(issuesNew, playwright.PageGotoOptions{
 		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
 		Timeout:   playwright.Float(60000),
 	}); err != nil {
@@ -319,7 +332,7 @@ func CreateIssue(title, body, template string, headless, dryRun bool) (map[strin
 	}
 	result := map[string]any{"iid": iid, "response": data}
 	if iid > 0 {
-		result["url"] = fmt.Sprintf("https://gitcode.com/%s/issues/%d", config.GitCodeRepo, iid)
+		result["url"] = fmt.Sprintf("https://gitcode.com/%s/issues/%d", repo, iid)
 	}
 	return result, nil
 }

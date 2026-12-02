@@ -480,15 +480,20 @@ const (
 	TagHMDailyCaseView   = "hm_daily_case_view"
 	TagHMWeeklyCase      = "hm_weekly_case_experience"
 	TagHMStarCaseRepo    = "hm_star_case_repo"
+	// 2026-11-27 新增：AI 云原生开发实践中心（aidevbp.developer.huaweicloud.com）
+	TagAINativeDailyCase  = "ai_native_daily_case"
+	TagAINativeWeeklyIssue = "ai_native_weekly_issue"
 )
 
 // GrowTags 便于按周期归类做批量预检。
 var GrowTags = map[string][]string{
 	"daily": {
 		TagDailyLogin, TagDevSpace, TagHMDailyCaseView, TagHMStarCaseRepo,
+		TagAINativeDailyCase,
 	},
 	"weekly": {
 		TagStarPracticeRepo, TagIssuePracticeRepo, TagHMWeeklyCase,
+		TagAINativeWeeklyIssue,
 	},
 	"monthly": {
 		TagPublishGallery,
@@ -518,6 +523,10 @@ func GrowTagTitle(tag string) string {
 		return "每周实践一次鸿蒙案例"
 	case TagHMStarCaseRepo:
 		return "Star一个鸿蒙案例代码仓"
+	case TagAINativeDailyCase:
+		return "体验AI云原生实践案例"
+	case TagAINativeWeeklyIssue:
+		return "给AI云原生开发实践中心提 Issue"
 	}
 	return tag
 }
