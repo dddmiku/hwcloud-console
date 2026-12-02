@@ -268,16 +268,33 @@ func CreateIssueInRepo(repo, title, body, template string, headless, dryRun bool
 	}
 	page.WaitForTimeout(800)
 
-	sections := ParseIssueSections(body)
+	// 填正文。
+	//
+	// 两种仓库形态都要支持：
+	//   a) 配了 4 个 Issue 模板（模板页选完后，编辑器里有 4 个 .cm-content，
+	//      每个对应模板的一个小节）—— 老仓库（eduSwarm）是这样；
+	//   b) 没有模板 / 只有一个编辑器（PracticeHub 实测）—— 必须把整篇
+	//      Markdown 写进唯一那个编辑器。
+	//
+	// 早先只按 a) 处理：sectionKeys 是写死的四个中文小节名，
+	// body 里的小节名对不上（或编辑器只有 1 个）就一条都不填，
+	// 结果是「标题填了、正文空、提交按钮 disabled」，响应里拿到的是
+	// Issue 列表而不是新建结果（iid=0），看起来像提交成功实则没有。
 	editors, err := page.Locator(".cm-content").All()
 	if err != nil {
 		return nil, err
 	}
+	if len(editors) == 0 {
+		return nil, fmt.Errorf("Issue 编辑器未渲染（当前 %s）", page.URL())
+	}
+	sections := ParseIssueSections(body)
+	matched := 0
 	for i, key := range sectionKeys {
 		text := sections[key]
 		if text == "" || i >= len(editors) {
 			continue
 		}
+		matched++
 		editor := editors[i]
 		if err := editor.Click(); err != nil {
 			continue
@@ -288,6 +305,19 @@ func CreateIssueInRepo(repo, title, body, template string, headless, dryRun bool
 			return nil, err
 		}
 		page.WaitForTimeout(300)
+	}
+	if matched == 0 || len(editors) == 1 {
+		// 单编辑器：整篇写进去（保留 Markdown 结构，比拆小节更通用）。
+		editor := editors[0]
+		if err := editor.Click(); err != nil {
+			return nil, err
+		}
+		page.WaitForTimeout(200)
+		_ = page.Keyboard().Press("Control+A")
+		if err := page.Keyboard().InsertText(strings.TrimSpace(body)); err != nil {
+			return nil, err
+		}
+		page.WaitForTimeout(500)
 	}
 
 	if dryRun {
@@ -366,6 +396,9 @@ func clickIssueSubmit(page playwright.Page) error {
 		"Create issue", "Create Issue", "New issue",
 		"Submit issue",
 		"提交 Issue", "提交Issue", "创建 Issue", "创建Issue",
+		// PracticeHub 的编辑器实测提交按钮文案是「新建 Issue」
+		// （页面顶部也有同名按钮，用 .Last() 取表单里的那个）。
+		"新建 Issue", "新建Issue",
 		"Submit", "提交",
 	}
 	for _, t := range texts {

@@ -950,6 +950,55 @@ func Main(args []string) int {
 		printJSON(result)
 		return 0
 
+	case "ai-native":
+		// AI 云原生实践中心（aidevbp）相关操作。
+		//   hwcloud ai-native status  只读查两个任务完成状态
+		//   hwcloud ai-native bind    用已保存的 GitCode 会话做 OAuth 绑定
+		//   hwcloud ai-native daily   做每日实践案例
+		//   hwcloud ai-native weekly  提 PracticeHub Issue（需先绑定）
+		//
+		// 执行期间 stdout 全部转 stderr：底层会打 [*] 进度行
+		// （如「[*] Issue 页面: ...」），混进 stdout 会让调用方的
+		// json.load 直接失败 —— 和 daily/weekly 的处理一致。
+		sub := ""
+		if len(rest) > 0 {
+			sub = rest[0]
+		}
+		dir := config.StateDir()
+		var res map[string]any
+		var rerr error
+		runWithStdoutToStderr(func() map[string]any {
+			sess, serr := huawei.NewForAccount(dir)
+			if serr != nil {
+				rerr = fmt.Errorf("建会话失败: %w", serr)
+				return nil
+			}
+			switch sub {
+			case "status":
+				res, rerr = task.AINativeStatus(sess)
+			case "bind":
+				res, rerr = task.BindGitCodeOAuth(sess, dir, false)
+			case "daily":
+				res, rerr = task.RunAINativeDailyCase(sess)
+			case "weekly":
+				title, body := task.DefaultAINativeIssue()
+				res, rerr = task.RunAINativeWeeklyIssue(sess, title, body)
+			default:
+				rerr = fmt.Errorf("用法: hwcloud ai-native <status|bind|daily|weekly>")
+			}
+			return nil
+		})
+		if rerr != nil {
+			return fail(rerr)
+		}
+		printJSON(res)
+		if sub == "bind" {
+			if ok, _ := res["ok"].(bool); !ok {
+				return 1
+			}
+		}
+		return 0
+
 	case "star":
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 		dryRun := fs.Bool("dry-run", false, "只检查，不点击")

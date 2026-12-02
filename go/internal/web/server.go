@@ -1085,6 +1085,8 @@ func taskLabel(name string) string {
 		return "AI云原生提Issue"
 	case "ai-native-status":
 		return "AI云原生状态"
+	case "ai-native-bind":
+		return "AI云原生绑定GitCode"
 	}
 	return name
 }
@@ -2636,6 +2638,20 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 				return map[string]any{"error": "建会话失败: " + serr.Error()}
 			}
 			res, err := task.AINativeStatus(sess)
+			if err != nil {
+				return map[string]any{"error": err.Error()}
+			}
+			return res
+
+		case "ai-native-bind":
+			// 用账号已保存的 GitCode 会话完成 aidevbp 侧 OAuth 绑定。
+			// 授权页需要 headed 浏览器（DISPLAY=:99），约 15-30 秒。
+			stateDir := filepath.Join(config.Root(), "accounts", id, "state")
+			sess, serr := huawei.NewForAccount(stateDir)
+			if serr != nil {
+				return map[string]any{"error": "建会话失败: " + serr.Error()}
+			}
+			res, err := task.BindGitCodeOAuth(sess, stateDir, false)
 			if err != nil {
 				return map[string]any{"error": err.Error()}
 			}

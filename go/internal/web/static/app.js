@@ -515,6 +515,7 @@ function renderAccount(a){
         act('run', 'issue', '提Issue') +
         act('run', 'star', 'Star仓库') +
         act('run', 'ai-native-weekly', 'AI云原生提Issue') +
+        act('run', 'ai-native-bind', 'AI云原生绑定GitCode') +
       '</div>' +
       '<div class="act-group">' +
         '<span class="act-label">一次性</span>' +
@@ -1163,7 +1164,7 @@ const TASK_LABELS = {
   lab: '云实验', blog: '发文章', issue: '提Issue', star: 'Star', eventjoin: '活动报名',
   grape: 'Star Grape', ict: 'ICT创新赛',
   'ai-native-daily': 'AI云原生实践', 'ai-native-weekly': 'AI云原生提Issue',
-  'ai-native-status': 'AI云原生状态',
+  'ai-native-status': 'AI云原生状态', 'ai-native-bind': 'AI云原生绑定GitCode',
   keepalive: '保活', 'gallery-publish': '展览馆发布',
 };
 

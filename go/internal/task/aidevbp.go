@@ -7,10 +7,15 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/playwright-community/playwright-go"
+
+	"hwcloud/internal/browser"
+	"hwcloud/internal/config"
 	"hwcloud/internal/huawei"
 )
 
@@ -69,6 +74,7 @@ func growCookieHeaderFor(sess *huawei.Session, site string) string {
 	return b.String()
 }
 
+
 // newAidevbpSession 用当前账号的华为云 cookie 换本站 token。
 func newAidevbpSession(sess *huawei.Session) (*aidevbpSession, error) {
 	if sess == nil {
@@ -90,6 +96,16 @@ func newAidevbpSession(sess *huawei.Session) (*aidevbpSession, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取用户信息失败: %w", err)
 	}
+
+	// eui-session 的身份参数（2026-12-02 实测）：
+	//   huawei_cloud_id ← domain_id（= islogin 的 userId / domainId，
+	//                     三者是同一个值）
+	//   domain_id       ← domain_id
+	//   username        ← username
+	//
+	// 不能用 islogin 的 bbs_userID：那是社区侧 ID，用它换出来的是另一个
+	// 空用户（daily_practice 全 false），积分/完成状态都看不到。
+	// 也不能用 projectId（同样会建出新用户）。
 	payload := map[string]any{
 		"huawei_cloud_id": u.DomainID,
 		"domain_id":       u.DomainID,
@@ -441,4 +457,187 @@ func AINativeStatus(sess *huawei.Session) (map[string]any, error) {
 		"daily_practice": c.DailyPractice,
 		"weekly_issue":   c.WeeklyIssue,
 	}, nil
+}
+
+// BindGitCodeOAuth 用本账号已保存的 GitCode 会话完成 aidevbp 侧 OAuth 绑定。
+//
+// 链路（2026-12-02 实测）：
+//  1. POST /api/v1/growth/gitcode/authorize 取 GitCode 授权页 URL
+//  2. 用账号自己的 gitcode_state.json 打开授权页（账号已登录 GitCode，
+//     页面直接显示「授权 AI云原生开发实践平台 / <用户名>」）
+//  3. 点「授权」，GitCode 302 回 https://aidevbp.../oauth/gitcode/callback?code=..
+//  4. 回调页前端自己会 POST /api/v1/growth/gitcode/callback 完成绑定
+//  5. 复查 /api/v1/growth/gitcode/binding 确认 bound=true
+//
+// 为什么不手工 POST callback：state 是 aidevbp 签的 JWT，code 一次性，
+// 让页面自己走完整流程最稳（且这正是网页端真实行为）。
+//
+// 前置：stateDir 下必须有 gitcode_state.json（各账号登录 GitCode 后都有）。
+func BindGitCodeOAuth(sess *huawei.Session, stateDir string, headless bool) (map[string]any, error) {
+	out := map[string]any{"task": "aidevbp_gitcode_bind"}
+	as, err := newAidevbpSession(sess)
+	if err != nil {
+		return out, err
+	}
+	out["user"] = as.user
+
+	// 已绑定就不重复
+	if b, err := as.Binding(); err == nil && b.Bound {
+		out["ok"] = true
+		out["already"] = true
+		out["gitcode_user"] = b.Username
+		out["msg"] = "GitCode 已绑定，无需重复"
+		return out, nil
+	}
+
+	// 1. 取授权地址
+	st, raw, err := as.do(http.MethodPost, "/api/v1/growth/gitcode/authorize", map[string]any{})
+	if err != nil {
+		return out, fmt.Errorf("取授权地址失败: %w", err)
+	}
+	if st != http.StatusOK {
+		return out, fmt.Errorf("取授权地址 HTTP %d: %s", st, clipBody(raw))
+	}
+	var authEnv struct {
+		Data struct {
+			AuthorizeURL string `json:"authorize_url"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &authEnv); err != nil {
+		return out, fmt.Errorf("授权地址解析失败: %w", err)
+	}
+	au := authEnv.Data.AuthorizeURL
+	if au == "" {
+		return out, fmt.Errorf("服务端未返回 authorize_url: %s", clipBody(raw))
+	}
+
+	// 2. 用本账号的 GitCode 会话打开授权页
+	gcState := filepath.Join(stateDir, "gitcode_state.json")
+	if _, serr := os.Stat(gcState); serr != nil {
+		return out, fmt.Errorf("未找到 GitCode 会话 %s，请先登录 GitCode", gcState)
+	}
+	if err := browser.EnsureDriver(); err != nil {
+		return out, err
+	}
+	pw, err := playwright.Run()
+	if err != nil {
+		return out, err
+	}
+	defer pw.Stop()
+
+	// GitCode 对无头浏览器有行为判定，必须 headed（DISPLAY=:99）。
+	br, ctx, err := browser.NewStorageContextUA(pw, gcState, headless, config.DefaultUA)
+	if err != nil {
+		return out, err
+	}
+	defer br.Close()
+	defer ctx.Close()
+
+	page, err := ctx.NewPage()
+	if err != nil {
+		return out, err
+	}
+
+	// 关键一步：回调页（aidevbp origin）会自己 POST
+	// /api/v1/growth/gitcode/callback，但它只在 localStorage 里有
+	// practicehub.access_token 时才带 Authorization。浏览器上下文是
+	// GitCode 的 storage state，aidevbp 的 localStorage 是空的，
+	// 不注入就会在回调页看到「Authentication required」。
+	//
+	// 所以先打开 aidevbp 首页（静态页，不需要华为云 cookie），
+	// 把刚换到的 token 写进 localStorage，再跳去 GitCode 授权。
+	if _, err := page.Goto(aidevbpBase+"/", playwright.PageGotoOptions{
+		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+		Timeout:   playwright.Float(45000),
+	}); err != nil {
+		return out, fmt.Errorf("打开 aidevbp 首页失败: %v", err)
+	}
+	if _, err := page.Evaluate(`(tok) => {
+		localStorage.setItem('practicehub.access_token', tok);
+		return true;
+	}`, as.token); err != nil {
+		return out, fmt.Errorf("注入 aidevbp token 失败: %v", err)
+	}
+	out["token_injected"] = true
+
+	// 3. 点授权。按钮文案实测「授权」；英文界面是 Authorize。
+	if _, err := page.Goto(au, playwright.PageGotoOptions{
+		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+		Timeout:   playwright.Float(60000),
+	}); err != nil {
+		return out, fmt.Errorf("打开授权页失败: %v", err)
+	}
+	page.WaitForTimeout(4000)
+
+	// 记录授权页展示的 GitCode 账号，便于核对是不是绑对了号
+	if v, err := page.Evaluate(`() => (document.body.innerText || '').slice(0, 400)`); err == nil {
+		out["authorize_page"] = fmt.Sprint(v)
+	}
+
+	clicked := false
+	for _, label := range []string{"授权", "同意授权", "确认授权", "Authorize", "Allow"} {
+		loc := page.Locator(fmt.Sprintf(`button:has-text("%s")`, label))
+		if n, _ := loc.Count(); n == 0 {
+			continue
+		}
+		if vis, _ := loc.First().IsVisible(); !vis {
+			continue
+		}
+		if err := loc.First().Click(playwright.LocatorClickOptions{Timeout: playwright.Float(8000)}); err == nil {
+			clicked = true
+			out["clicked_label"] = label
+			break
+		}
+	}
+	if !clicked {
+		body, _ := page.Locator("body").InnerText()
+		out["ok"] = false
+		out["url"] = page.URL()
+		out["page"] = clipBody([]byte(body))
+		out["msg"] = "没找到授权按钮：GitCode 会话可能已失效，或页面改版"
+		return out, nil
+	}
+
+	// 4. 等回调页完成绑定（页面自己 POST callback）
+	var bound bool
+	deadline := time.Now().Add(45 * time.Second)
+	for time.Now().Before(deadline) {
+		page.WaitForTimeout(1500)
+		u := page.URL()
+		if !strings.Contains(u, "/oauth/gitcode/callback") && !strings.Contains(u, "aidevbp.developer.huaweicloud.com") {
+			continue
+		}
+		if b, berr := as.Binding(); berr == nil && b.Bound {
+			bound = true
+			out["gitcode_user"] = b.Username
+			break
+		}
+	}
+
+	// 回调页可能还没跑完，再给一次机会
+	if !bound {
+		if b, berr := as.Binding(); berr == nil && b.Bound {
+			bound = true
+			out["gitcode_user"] = b.Username
+		}
+	}
+	out["url"] = page.URL()
+	if bound {
+		out["ok"] = true
+		out["msg"] = "GitCode OAuth 绑定成功"
+		return out, nil
+	}
+	body, _ := page.Locator("body").InnerText()
+	out["ok"] = false
+	out["page"] = clipBody([]byte(body))
+	out["msg"] = "授权已点击但绑定未生效：回调页可能报错，请查看 page 字段"
+	return out, nil
+}
+
+// DefaultAINativeIssue 返回 PracticeHub Issue 的默认标题与正文。
+//
+// CLI 没有 data/ 目录时用它；面板优先读 data/issue_practicehub.md。
+func DefaultAINativeIssue() (string, string) {
+	return "建议为实践列表增加按难度与场景的组合筛选",
+		"## 背景\n\n实践广场目前只能单选筛选，想找「中级难度 + 码道基础 + GitCode」这类组合需要多次切换。\n\n## 期望功能\n\n支持多条件组合筛选，并在从详情页返回列表时保留筛选状态。\n\n## 补充说明\n\n可以先把筛选条件写进 URL query，刷新和分享链接都能复现同一份列表。"
 }
