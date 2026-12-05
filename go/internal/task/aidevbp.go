@@ -97,19 +97,41 @@ func newAidevbpSession(sess *huawei.Session) (*aidevbpSession, error) {
 		return nil, fmt.Errorf("读取用户信息失败: %w", err)
 	}
 
-	// eui-session 的身份参数（2026-12-02 实测）：
-	//   huawei_cloud_id ← domain_id（= islogin 的 userId / domainId，
-	//                     三者是同一个值）
-	//   domain_id       ← domain_id
-	//   username        ← username
+	// eui-session 的身份参数。2026-12-05 站点改版后服务端加强了校验：
 	//
-	// 不能用 islogin 的 bbs_userID：那是社区侧 ID，用它换出来的是另一个
-	// 空用户（daily_practice 全 false），积分/完成状态都看不到。
-	// 也不能用 projectId（同样会建出新用户）。
+	//   站点前端（index-Ccpv1VvI.js）取 huawei_cloud_id 的顺序是
+	//   ["bbs_userID", "userId"]，即**优先 bbs_userID**。
+	//   用 domain_id 冒充会直接 401 EUI login identity could not be verified
+	//   （2026-12-05 实测，四个账号全中）。
+	//
+	//   bbs_userID 从 devdata 的 islogin 接口取（checklogin JSONP）。
+	//   取不到时才退回 domain_id（旧版行为，改版前可用）。
+	//
+	// 注意：用 bbs_userID 换出来的是「社区身份」对应的用户行，它和早先用
+	// domain_id 建的行不是同一行。每日任务（practice-starts）在这行上照常
+	// 计分；但 GitCode OAuth 绑定要重新做一次（旧绑定挂在旧行上）。
+	ident, ierr := euiIdentity(sess)
+	if ierr != nil {
+		return nil, ierr
+	}
+	cloudID := ident.BBSUserID
+	if cloudID == "" {
+		cloudID = u.DomainID
+	}
+	domainID := ident.DomainID
+	if domainID == "" {
+		domainID = u.DomainID
+	}
+	username := ident.Username
+	if username == "" {
+		username = u.DomainName
+	}
 	payload := map[string]any{
-		"huawei_cloud_id": u.DomainID,
-		"domain_id":       u.DomainID,
-		"username":        u.DomainName,
+		"huawei_cloud_id": cloudID,
+		"domain_id":       domainID,
+		"username":        username,
+		"email":           ident.Email,
+		"avatar_url":      ident.AvatarURL,
 	}
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequest(http.MethodPost, aidevbpBase+"/api/v1/auth/huawei/eui-session", bytes.NewReader(body))
@@ -144,7 +166,67 @@ func newAidevbpSession(sess *huawei.Session) (*aidevbpSession, error) {
 	if env.Data.AccessToken == "" {
 		return nil, fmt.Errorf("换票未返回 access_token: %s", clipBody(raw))
 	}
-	return &aidevbpSession{token: env.Data.AccessToken, user: u.DomainName}, nil
+	return &aidevbpSession{token: env.Data.AccessToken, user: username}, nil
+}
+
+// euiIdentity 是 devdata islogin（checklogin JSONP）返回的身份信息。
+//
+// 站点前端用 eco-login.js 的 getUserInfo 拿它，再按
+// bbs_userID → userId 的顺序取 huawei_cloud_id。
+type euiIdentityInfo struct {
+	BBSUserID string
+	DomainID  string
+	Username  string
+	Email     string
+	AvatarURL string
+}
+
+// euiIdentity 拉取当前会话的 EUI 身份。
+//
+// 接口是 JSONP：checklogin({...})。解析时取第一个 "(" 和最后一个 ")"。
+// Cookie 必须带上 .huaweicloud.com 父域（growCookieHeaderFor）。
+func euiIdentity(sess *huawei.Session) (euiIdentityInfo, error) {
+	var out euiIdentityInfo
+	req, err := http.NewRequest(http.MethodGet,
+		"https://devdata.huaweicloud.com/index/islogin?callback=checklogin", nil)
+	if err != nil {
+		return out, err
+	}
+	req.Header.Set("Cookie", growCookieHeaderFor(sess, "https://devdata.huaweicloud.com/"))
+	req.Header.Set("User-Agent", sess.UserAgent())
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Referer", "https://devdata.huaweicloud.com/")
+	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	if err != nil {
+		return out, fmt.Errorf("读取 EUI 身份失败: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return out, fmt.Errorf("读取 EUI 身份 HTTP %d: %s", resp.StatusCode, clipBody(raw))
+	}
+	s := string(raw)
+	i := strings.Index(s, "(")
+	j := strings.LastIndex(s, ")")
+	if i < 0 || j <= i {
+		return out, fmt.Errorf("EUI 身份响应格式异常: %s", clipBody(raw))
+	}
+	var info struct {
+		BBSUserID string `json:"bbs_userID"`
+		DomainID  string `json:"domainId"`
+		Username  string `json:"username"`
+		Email     string `json:"email"`
+		AvatarURL string `json:"avatar_url"`
+	}
+	if err := json.Unmarshal([]byte(s[i+1:j]), &info); err != nil {
+		return out, fmt.Errorf("EUI 身份解析失败: %w", err)
+	}
+	out.BBSUserID = info.BBSUserID
+	out.DomainID = info.DomainID
+	out.Username = info.Username
+	out.Email = info.Email
+	out.AvatarURL = info.AvatarURL
+	return out, nil
 }
 
 // aidevbpDo 带 Bearer 调本站 API。
