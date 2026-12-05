@@ -477,6 +477,17 @@ func RunHarmonyStarBrowser(sess *huawei.Session, stateDir string, headless bool)
 // runHarmonyStarBrowserInner 是 RunHarmonyStarBrowser 的浏览器实现主体，
 // 拆出来是为了给外层加看门狗。cases 由调用方传入（已在超时保护内完成拉取）。
 func runHarmonyStarBrowserInner(sess *huawei.Session, stateDir string, headless bool, cases []harmonyCase) (map[string]any, error) {
+	// 统一预算：从函数入口开始算，而不是只给候选循环计时。
+	//
+	// 2026-11-30~12-04 间歇性「8 分钟未完成」的根因：内层原本只给
+	// 「遍历候选仓库」7 分钟，但循环前还有浏览器启动 + 登录态预检
+	// （page.Goto 最长 60s + 5s 等待），循环内单次 Goto 也可能吃满 30s。
+	// 7min + 前置 ~1.5min + 单次超时尾巴 > 外层 8min 看门狗，
+	// 于是内层还没走到优雅收尾就被外层判死。
+	// 现在整段共用一个 deadline（6 分 30 秒），保证内层一定先于外层返回。
+	startedAt := time.Now()
+	hardDeadline := startedAt.Add(6*time.Minute + 30*time.Second)
+
 	// 只保留有 publicRepo 的案例
 	type candidate struct {
 		CaseID   string
@@ -526,9 +537,9 @@ func runHarmonyStarBrowserInner(sess *huawei.Session, stateDir string, headless 
 	// 且有 Star 区（说明页面渲染完了）。命中就打过期前缀让上层重登。
 	if _, err := page.Goto(gitcodeLoginProbeURL(cands[0].RepoPath), playwright.PageGotoOptions{
 		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
-		Timeout:   playwright.Float(60000),
+		Timeout:   playwright.Float(30000),
 	}); err == nil {
-		page.WaitForTimeout(5000)
+		page.WaitForTimeout(3000)
 		if logged, why := gitcodePageLoggedIn(page); !logged {
 			return nil, fmt.Errorf("%sGitCode 未登录（%s）", errGitCodeExpired, why)
 		}
@@ -538,7 +549,7 @@ func runHarmonyStarBrowserInner(sess *huawei.Session, stateDir string, headless 
 	//
 	// 内层自限 7 分钟：外层看门狗是 8 分钟，内层必须先到期，
 	// 否则永远走不到「返回已试列表」的收尾分支。
-	starDeadline := time.Now().Add(7 * time.Minute)
+	starDeadline := hardDeadline
 	attempts := []map[string]any{}
 	for _, cand := range cands {
 		if time.Now().After(starDeadline) {
@@ -550,18 +561,18 @@ func runHarmonyStarBrowserInner(sess *huawei.Session, stateDir string, headless 
 				"completed":     false,
 				"pending_check": true,
 				"tried":         attempts,
-				"msg": fmt.Sprintf("遍历 %d 个候选仓库仍未找到可 Star 的（超时 7 分钟），下次再试", len(attempts)),
+				"msg": fmt.Sprintf("遍历 %d 个候选仓库仍未找到可 Star 的（总预算耗尽），下次再试", len(attempts)),
 			}, nil
 		}
 		repoURL := "https://gitcode.com/" + cand.RepoPath
 		if _, err := page.Goto(repoURL, playwright.PageGotoOptions{
 			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
-			Timeout:   playwright.Float(30000),
+			Timeout:   playwright.Float(15000),
 		}); err != nil {
 			attempts = append(attempts, map[string]any{"repo": cand.RepoPath, "skip": "goto: " + err.Error()})
 			continue
 		}
-		page.WaitForTimeout(4000)
+		page.WaitForTimeout(3000)
 		dismissGitcodeGuide(page)
 
 		text, starred := starButtonState(page)
@@ -608,6 +619,22 @@ func runHarmonyStarBrowserInner(sess *huawei.Session, stateDir string, headless 
 		for i, wait := range backoff {
 			if wait > 0 {
 				time.Sleep(wait)
+			}
+			// 核验退避也要受总预算约束：点完 Star 后如果已经接近外层
+			// 看门狗，就带着 pending_check 优雅返回，别让外层判死
+			// （pending_check 的语义是「Star 已生效、等同步」，下次重跑
+			// 开头那次 check 会直接判定完成，不会重复点）。
+			if time.Now().After(hardDeadline) {
+				return map[string]any{
+					"task_key":      "gitcode-star",
+					"completed":     false,
+					"pending_check": true,
+					"repo":          cand.RepoPath,
+					"case_id":       cand.CaseID,
+					"before":        before,
+					"after":         after,
+					"msg":           "已点 Star，核验等待超出本轮预算；Star 已生效，勿重复点击，稍后重跑即可",
+				}, nil
 			}
 			done, detail, err := checkGitcodeStar(sess, cand.CaseID)
 			if err != nil {
