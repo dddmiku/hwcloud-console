@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -4364,8 +4365,20 @@ func (s *Server) runDaily() map[string]any {
 			svcLog("[daily] AI云原生实践失败（建会话）: %v", serr)
 			steps = append(steps, map[string]any{"name": "AI云原生实践", "ok": false, "msg": serr.Error()})
 		} else if res, err := task.RunAINativeDailyCase(sess); err != nil {
-			svcLog("[daily] AI云原生实践失败: %v", err)
-			steps = append(steps, map[string]any{"name": "AI云原生实践", "ok": false, "msg": err.Error()})
+			if errors.Is(err, task.ErrAidevbpUpstreamDown) {
+				// 上游站点故障（网关 504/超时）：不是账号问题、也不是任务
+				// 失败。标 need_manual 让 summarizeSteps 归入「待人工」
+				// 而不是「失败」，避免每天推 task_fail 误导排查。
+				svcLog("[daily] AI云原生实践暂不可用（上游故障）: %v", err)
+				steps = append(steps, map[string]any{
+					"name": "AI云原生实践", "ok": false,
+					"msg":  "aidevbp 站点 API 故障（网关超时/5xx），稍后重试",
+					"detail": map[string]any{"need_manual": true, "upstream_down": true, "err": err.Error()},
+				})
+			} else {
+				svcLog("[daily] AI云原生实践失败: %v", err)
+				steps = append(steps, map[string]any{"name": "AI云原生实践", "ok": false, "msg": err.Error()})
+			}
 		} else if done, _ := res["completed"].(bool); done || res["already"] == true {
 			svcLog("[daily] AI云原生实践完成")
 			steps = append(steps, map[string]any{"name": "AI云原生实践", "ok": true, "msg": "+30", "detail": res})
@@ -4673,8 +4686,17 @@ issueStep:
 	} else {
 		title, body := aiNativeIssueTemplate()
 		if res, err := task.RunAINativeWeeklyIssue(sess, title, body); err != nil {
-			svcLog("[weekly] AI云原生提Issue失败: %v", err)
-			steps = append(steps, map[string]any{"name": "AI云原生提Issue", "ok": false, "msg": err.Error()})
+			if errors.Is(err, task.ErrAidevbpUpstreamDown) {
+				svcLog("[weekly] AI云原生提Issue暂不可用（上游故障）: %v", err)
+				steps = append(steps, map[string]any{
+					"name": "AI云原生提Issue", "ok": false,
+					"msg":  "aidevbp 站点 API 故障（网关超时/5xx），稍后重试",
+					"detail": map[string]any{"need_manual": true, "upstream_down": true, "err": err.Error()},
+				})
+			} else {
+				svcLog("[weekly] AI云原生提Issue失败: %v", err)
+				steps = append(steps, map[string]any{"name": "AI云原生提Issue", "ok": false, "msg": err.Error()})
+			}
 		} else if done, _ := res["completed"].(bool); done || res["already"] == true {
 			svcLog("[weekly] AI云原生提Issue完成")
 			steps = append(steps, map[string]any{"name": "AI云原生提Issue", "ok": true, "msg": "+60", "detail": res})

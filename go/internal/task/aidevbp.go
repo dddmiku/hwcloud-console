@@ -75,6 +75,50 @@ func growCookieHeaderFor(sess *huawei.Session, site string) string {
 }
 
 
+// ErrAidevbpUpstreamDown 表示 aidevbp 站点后端故障（网关 502/503/504 或
+// 请求超时），不是账号问题、也不是任务失败。
+//
+// 2026-12-07 实测：站点静态页与 JS 正常（200），但**所有** /api/v1/*
+// 全部 504（nginx/1.27.5 网关超时），换多个源站 IP、带浏览器 UA 都一样。
+// 这种属于上游服务不可用，应当标记为「待重试」而不是任务失败，
+// 否则每天都会推 task_fail，看起来像我们的代码坏了。
+var ErrAidevbpUpstreamDown = fmt.Errorf("AIDEVBP_UPSTREAM_DOWN: aidevbp 站点 API 不可用（网关超时/5xx）")
+
+// isAidevbpUpstreamErr 判断错误是否属于「上游站点不可用」。
+//
+// 判据：
+//   - HTTP 502 / 503 / 504（网关层错误）
+//   - 请求超时 / 连接失败（站点后端不响应）
+//
+// 401 不在此列：那是身份问题，需要换票逻辑处理。
+func isAidevbpUpstreamErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	if strings.Contains(s, "502") || strings.Contains(s, "503") ||
+		strings.Contains(s, "504") {
+		return true
+	}
+	low := strings.ToLower(s)
+	return strings.Contains(low, "timeout") ||
+		strings.Contains(low, "deadline exceeded") ||
+		strings.Contains(low, "connection refused") ||
+		strings.Contains(low, "no such host") ||
+		strings.Contains(low, "eof")
+}
+
+// wrapAidevbpErr 把上游故障包装成可识别错误，其余原样返回。
+func wrapAidevbpErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if isAidevbpUpstreamErr(err) {
+		return fmt.Errorf("%w（原始错误：%v）", ErrAidevbpUpstreamDown, err)
+	}
+	return err
+}
+
 // newAidevbpSession 用当前账号的华为云 cookie 换本站 token。
 func newAidevbpSession(sess *huawei.Session) (*aidevbpSession, error) {
 	if sess == nil {
@@ -134,25 +178,49 @@ func newAidevbpSession(sess *huawei.Session) (*aidevbpSession, error) {
 		"avatar_url":      ident.AvatarURL,
 	}
 	body, _ := json.Marshal(payload)
-	req, err := http.NewRequest(http.MethodPost, aidevbpBase+"/api/v1/auth/huawei/eui-session", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
+
+	// 换票短重试：网关 502/503/504 与瞬时超时很常见（2026-12-06 实测
+	// 同一轮里有的账号 502、有的超时，几秒后重试常常就通了）。
+	// 只对「上游不可用」重试，401 等身份错误直接返回。
+	var raw []byte
+	var lastErr error
+	for attempt, wait := range []time.Duration{0, 5 * time.Second, 12 * time.Second} {
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		req, rerr := http.NewRequest(http.MethodPost, aidevbpBase+"/api/v1/auth/huawei/eui-session", bytes.NewReader(body))
+		if rerr != nil {
+			return nil, rerr
+		}
+		// Cookie 必须覆盖 huaweicloud.com 及其子域：Session.CookieHeader() 只拼了
+		// developer / harmonybp / edu 三个域，aidevbp 子域不在其中，漏了会换票 401。
+		req.Header.Set("Cookie", growCookieHeaderFor(sess, aidevbpBase))
+		req.Header.Set("User-Agent", sess.UserAgent())
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Referer", aidevbpBase+"/")
+		resp, derr := (&http.Client{Timeout: 25 * time.Second}).Do(req)
+		if derr != nil {
+			lastErr = wrapAidevbpErr(fmt.Errorf("换票请求失败: %w", derr))
+			if isAidevbpUpstreamErr(lastErr) {
+				continue
+			}
+			return nil, lastErr
+		}
+		raw, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			lastErr = wrapAidevbpErr(fmt.Errorf("换票 HTTP %d: %s", resp.StatusCode, clipBody(raw)))
+			if isAidevbpUpstreamErr(lastErr) && attempt < 2 {
+				continue
+			}
+			return nil, lastErr
+		}
+		lastErr = nil
+		break
 	}
-	// Cookie 必须覆盖 huaweicloud.com 及其子域：Session.CookieHeader() 只拼了
-	// developer / harmonybp / edu 三个域，aidevbp 子域不在其中，漏了会换票 401。
-	req.Header.Set("Cookie", growCookieHeaderFor(sess, aidevbpBase))
-	req.Header.Set("User-Agent", sess.UserAgent())
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Referer", aidevbpBase+"/")
-	resp, err := (&http.Client{Timeout: 25 * time.Second}).Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("换票请求失败: %w", err)
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("换票 HTTP %d: %s", resp.StatusCode, clipBody(raw))
+	if lastErr != nil {
+		return nil, lastErr
 	}
 	var env struct {
 		Code string `json:"code"`
@@ -248,7 +316,7 @@ func (s *aidevbpSession) do(method, path string, body any) (int, []byte, error) 
 	}
 	resp, err := (&http.Client{Timeout: 25 * time.Second}).Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, wrapAidevbpErr(err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -270,7 +338,7 @@ func (s *aidevbpSession) Completion() (aidevbpCompletion, error) {
 	}
 	out.Raw = clipBody(raw)
 	if st != http.StatusOK {
-		return out, fmt.Errorf("完成状态 HTTP %d: %s", st, out.Raw)
+		return out, wrapAidevbpErr(fmt.Errorf("完成状态 HTTP %d: %s", st, out.Raw))
 	}
 	var env struct {
 		Data struct {
@@ -309,7 +377,7 @@ func (s *aidevbpSession) listPractices(pageSize int) ([]aidevbpPractice, error) 
 		return nil, err
 	}
 	if st != http.StatusOK {
-		return nil, fmt.Errorf("实践列表 HTTP %d: %s", st, clipBody(raw))
+		return nil, wrapAidevbpErr(fmt.Errorf("实践列表 HTTP %d: %s", st, clipBody(raw)))
 	}
 	var env struct {
 		Data struct {
@@ -387,11 +455,11 @@ func RunAINativeDailyCase(sess *huawei.Session) (map[string]any, error) {
 	}
 	st, raw, err := as.do(http.MethodPost, "/api/v1/analytics/practice-starts", payload)
 	if err != nil {
-		return out, fmt.Errorf("上报实践失败: %w", err)
+		return out, wrapAidevbpErr(fmt.Errorf("上报实践失败: %w", err))
 	}
 	out["report_http"] = st
 	if st != http.StatusOK && st != http.StatusCreated {
-		return out, fmt.Errorf("上报实践 HTTP %d: %s", st, clipBody(raw))
+		return out, wrapAidevbpErr(fmt.Errorf("上报实践 HTTP %d: %s", st, clipBody(raw)))
 	}
 
 	// 服务端结算有延迟，退避复查
@@ -437,7 +505,7 @@ func (s *aidevbpSession) Binding() (aidevbpBinding, error) {
 		return out, err
 	}
 	if st != http.StatusOK {
-		return out, fmt.Errorf("绑定状态 HTTP %d: %s", st, clipBody(raw))
+		return out, wrapAidevbpErr(fmt.Errorf("绑定状态 HTTP %d: %s", st, clipBody(raw)))
 	}
 	var env struct {
 		Data struct {
