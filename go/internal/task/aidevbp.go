@@ -156,7 +156,11 @@ func newAidevbpSession(sess *huawei.Session) (*aidevbpSession, error) {
 	// 计分；但 GitCode OAuth 绑定要重新做一次（旧绑定挂在旧行上）。
 	ident, ierr := euiIdentity(sess)
 	if ierr != nil {
-		return nil, ierr
+		// islogin 偶发返回空 body（2026-12-07 大号实测：HTTP 200 但
+		// 响应为空，成长中心本身正常）。此时退回 domain_id ——
+		// 虽然换票可能撞 23505，但比直接失败更接近原行为，
+		// 且不会把「身份读取失败」误报成任务失败。
+		ident = euiIdentityInfo{}
 	}
 	cloudID := ident.BBSUserID
 	if cloudID == "" {
