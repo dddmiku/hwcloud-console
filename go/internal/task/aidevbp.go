@@ -184,7 +184,10 @@ func newAidevbpSession(sess *huawei.Session) (*aidevbpSession, error) {
 	// 只对「上游不可用」重试，401 等身份错误直接返回。
 	var raw []byte
 	var lastErr error
-	for attempt, wait := range []time.Duration{0, 5 * time.Second, 12 * time.Second} {
+	// 站点 2026-12-07 实测处于间歇性故障：10 次探活只有 4 次成功，
+	// 失败全是 504/502。重试窗口拉到 ~90 秒（5 次），抓住成功窗口的概率
+	// 明显提高（按 40% 成功率算，5 次全失败约 8%）。
+	for attempt, wait := range []time.Duration{0, 8 * time.Second, 15 * time.Second, 25 * time.Second, 40 * time.Second} {
 		if wait > 0 {
 			time.Sleep(wait)
 		}
@@ -211,7 +214,7 @@ func newAidevbpSession(sess *huawei.Session) (*aidevbpSession, error) {
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			lastErr = wrapAidevbpErr(fmt.Errorf("换票 HTTP %d: %s", resp.StatusCode, clipBody(raw)))
-			if isAidevbpUpstreamErr(lastErr) && attempt < 2 {
+			if isAidevbpUpstreamErr(lastErr) && attempt < 4 {
 				continue
 			}
 			return nil, lastErr
@@ -299,28 +302,54 @@ func euiIdentity(sess *huawei.Session) (euiIdentityInfo, error) {
 
 // aidevbpDo 带 Bearer 调本站 API。
 func (s *aidevbpSession) do(method, path string, body any) (int, []byte, error) {
-	var rd io.Reader
+	var payload []byte
 	if body != nil {
-		b, _ := json.Marshal(body)
-		rd = bytes.NewReader(b)
+		payload, _ = json.Marshal(body)
 	}
-	req, err := http.NewRequest(method, aidevbpBase+path, rd)
-	if err != nil {
-		return 0, nil, err
+
+	// 对幂等 GET 与站点故障做短重试：2026-12-07 站点间歇性 502/504，
+	// 单次失败不代表任务失败。POST（practice-starts）也重试 —— 服务端按
+	// interaction_id 幂等，重复上报不会重复计分。
+	// 只重试上游故障（5xx/超时），401/403 等直接返回。
+	var lastSt int
+	var lastRaw []byte
+	var lastErr error
+	for attempt, wait := range []time.Duration{0, 6 * time.Second, 12 * time.Second, 20 * time.Second} {
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		var rd io.Reader
+		if payload != nil {
+			rd = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequest(method, aidevbpBase+path, rd)
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+s.token)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Referer", aidevbpBase+"/")
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, derr := (&http.Client{Timeout: 25 * time.Second}).Do(req)
+		if derr != nil {
+			lastErr = wrapAidevbpErr(derr)
+			lastSt, lastRaw = 0, nil
+			if isAidevbpUpstreamErr(lastErr) && attempt < 3 {
+				continue
+			}
+			return 0, nil, lastErr
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		lastSt, lastRaw, lastErr = resp.StatusCode, raw, nil
+		if (resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504) && attempt < 3 {
+			continue
+		}
+		return lastSt, lastRaw, nil
 	}
-	req.Header.Set("Authorization", "Bearer "+s.token)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Referer", aidevbpBase+"/")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := (&http.Client{Timeout: 25 * time.Second}).Do(req)
-	if err != nil {
-		return 0, nil, wrapAidevbpErr(err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	return resp.StatusCode, raw, err
+	return lastSt, lastRaw, lastErr
 }
 
 // aidevbpCompletion 查两个任务的完成状态。
