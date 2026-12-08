@@ -38,8 +38,10 @@ const (
 
 // aidevbpSession 是换票后的会话。
 type aidevbpSession struct {
-	token string
-	user  string
+	token  string
+	user   string
+	hwSess   *huawei.Session // 用于 token 失效时自动重换
+	refreshed bool           // 本次调用是否已自动重换过（防死循环）
 }
 
 
@@ -199,9 +201,23 @@ func newAidevbpSession(sess *huawei.Session) (*aidevbpSession, error) {
 		if rerr != nil {
 			return nil, rerr
 		}
-		// Cookie 必须覆盖 huaweicloud.com 及其子域：Session.CookieHeader() 只拼了
-		// developer / harmonybp / edu 三个域，aidevbp 子域不在其中，漏了会换票 401。
-		req.Header.Set("Cookie", growCookieHeaderFor(sess, aidevbpBase))
+		// Cookie 必须用 Session.CookieHeader()，不能用 growCookieHeaderFor(aidevbp)。
+		//
+		// 2026-12-08 实测定位：
+		//   CookieHeader() 拼 developer + harmonybp + edu 三个域 → 2192 字符
+		//   growCookieHeaderFor(aidevbp) 按 aidevbp 域取 jar → 只有 749 字符
+		// 两者 cookie **名字**相同（25 个），但 aidevbp 域匹配到的多是
+		// host-only / 空 domain 的短值，缺了带 .huaweicloud.com 域的关键
+		// 会话值（SSO 相关）。结果：
+		//   带 CookieHeader() → 换票 200（实测 3/3）
+		//   带 growCookieHeaderFor → 换票 401（实测 6/6）
+		// 这是 2026-12-05 起「EUI login identity could not be verified」
+		// 反复出现的真正原因。
+		ck := sess.CookieHeader()
+		if strings.TrimSpace(ck) == "" {
+			ck = growCookieHeaderFor(sess, aidevbpBase)
+		}
+		req.Header.Set("Cookie", ck)
 		req.Header.Set("User-Agent", sess.UserAgent())
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json")
@@ -241,7 +257,7 @@ func newAidevbpSession(sess *huawei.Session) (*aidevbpSession, error) {
 	if env.Data.AccessToken == "" {
 		return nil, fmt.Errorf("换票未返回 access_token: %s", clipBody(raw))
 	}
-	return &aidevbpSession{token: env.Data.AccessToken, user: username}, nil
+	return &aidevbpSession{token: env.Data.AccessToken, user: username, hwSess: sess}, nil
 }
 
 // euiIdentity 是 devdata islogin（checklogin JSONP）返回的身份信息。
@@ -351,6 +367,17 @@ func (s *aidevbpSession) do(method, path string, body any) (int, []byte, error) 
 		if (resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504) && attempt < 3 {
 			continue
 		}
+		// 401 且本会话还没重换过：token 可能刚签发就失效（2026-12-08
+		// 实测站点偶发：换票 200，紧接着 Completion 401）。重换一次再试，
+		// 只做一次避免死循环。
+		if resp.StatusCode == http.StatusUnauthorized && !s.refreshed && s.hwSess != nil {
+			s.refreshed = true
+			if ns, rerr := newAidevbpSession(s.hwSess); rerr == nil && ns.token != "" {
+				s.token = ns.token
+				// 用新 token 重试本请求（range 会继续到下一个 attempt）
+				continue
+			}
+		}
 		return lastSt, lastRaw, nil
 	}
 	return lastSt, lastRaw, lastErr
@@ -444,14 +471,21 @@ func RunAINativeDailyCase(sess *huawei.Session) (map[string]any, error) {
 	}
 	out["user"] = as.user
 
-	if c, err := as.Completion(); err == nil {
-		if c.DailyPractice {
-			out["already"] = true
-			out["msg"] = "今日已完成，无需重复"
-			return out, nil
-		}
-	} else {
-		out["completion_err"] = err.Error()
+	// 完成状态查询同时也是 token 有效性校验。
+	//
+	// 2026-12-08 踩坑：早先这里把 Completion() 的错误只记进
+	// completion_err 就继续往下跑，结果拿着无效/空 token 去调
+	// practice-starts，报「上报实践 HTTP 401: Authentication required」——
+	// 表面看是上报失败，实际根因在换票。这里改成：查询失败就直接返回，
+	// 把换票/鉴权错误如实暴露出来，不再产生误导性的下游 401。
+	c, cerr := as.Completion()
+	if cerr != nil {
+		return out, cerr
+	}
+	if c.DailyPractice {
+		out["already"] = true
+		out["msg"] = "今日已完成，无需重复"
+		return out, nil
 	}
 
 	practices, err := as.listPractices(30)
@@ -568,12 +602,15 @@ func RunAINativeWeeklyIssue(sess *huawei.Session, title, body string) (map[strin
 	}
 	out["user"] = as.user
 
-	if c, err := as.Completion(); err == nil {
-		if c.WeeklyIssue {
-			out["already"] = true
-			out["msg"] = "本周已完成，无需重复"
-			return out, nil
-		}
+	// 同每日任务：完成状态查询失败直接返回，避免拿坏 token 继续调接口。
+	c, cerr := as.Completion()
+	if cerr != nil {
+		return out, cerr
+	}
+	if c.WeeklyIssue {
+		out["already"] = true
+		out["msg"] = "本周已完成，无需重复"
+		return out, nil
 	}
 
 	// 先查 GitCode OAuth 绑定。
