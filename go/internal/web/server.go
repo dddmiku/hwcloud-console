@@ -4323,11 +4323,14 @@ func (s *Server) runDaily() map[string]any {
 			svcLog("[daily] 鸿蒙Star需要先绑定 GitCode")
 			steps = append(steps, map[string]any{"name": "鸿蒙Star", "ok": false, "msg": "需要先绑定 GitCode"})
 		} else if pending, _ := res["pending_check"].(bool); pending {
-			// Star 已经真的点上了，只是华为云侧还没同步到。这不是失败，
-			// 但也还不能算成功 —— 重复点会变成取消 Star，所以留给下次跑。
+			// Star 已经真的点上了，只是华为云侧还没同步到。
+			//
+			// 语义是「动作已完成、等平台同步」：重跑时开头那次
+			// checkGitcodeStar 会直接判定完成，不会重复点（重复点等于取消）。
+			// 因此不该算失败 —— 早先记 ok=false 导致每天误报 task_fail。
 			msg, _ := res["msg"].(string)
-			svcLog("[daily] 鸿蒙Star待同步: %s", msg)
-			steps = append(steps, map[string]any{"name": "鸿蒙Star", "ok": false, "msg": msg, "detail": res})
+			svcLog("[daily] 鸿蒙Star已点待同步: %s", msg)
+			steps = append(steps, map[string]any{"name": "鸿蒙Star", "ok": true, "msg": "已 Star，待平台同步（重跑会自动跳过）", "detail": res})
 		} else {
 		// 失败时把核验细节打出来。
 		//
@@ -4383,10 +4386,14 @@ func (s *Server) runDaily() map[string]any {
 			svcLog("[daily] AI云原生实践完成")
 			steps = append(steps, map[string]any{"name": "AI云原生实践", "ok": true, "msg": "+30", "detail": res})
 		} else if pending, _ := res["pending_check"].(bool); pending {
-			// 已上报但服务端未结算：不是失败，留给下次跑（重跑会先查状态）。
+			// 已上报但服务端未结算。
+			//
+			// 语义是「动作已完成、只等平台记账」—— 重跑时开头的
+			// Completion 查询会直接判定完成并跳过，所以不该算失败。
+			// 早先这里记 ok=false，导致每天/每周固定误报 task_fail。
 			msg, _ := res["msg"].(string)
-			svcLog("[daily] AI云原生实践待结算: %s", msg)
-			steps = append(steps, map[string]any{"name": "AI云原生实践", "ok": false, "msg": msg, "detail": res})
+			svcLog("[daily] AI云原生实践已上报待结算: %s", msg)
+			steps = append(steps, map[string]any{"name": "AI云原生实践", "ok": true, "msg": "已上报，待平台结算（重跑会自动跳过）", "detail": res})
 		} else {
 			msg, _ := res["msg"].(string)
 			if msg == "" {
@@ -4644,7 +4651,10 @@ issueStep:
 		steps = append(steps, map[string]any{"name": "鸿蒙每周实践", "ok": true, "msg": "环境已就绪", "detail": res})
 	} else {
 		msg, _ := res["msg"].(string)
-		svcLog("[weekly] 鸿蒙每周实践未完成: %s", msg)
+		// 「环境未在 12 分钟内就绪」是 DevSpace 侧慢，不是任务逻辑失败；
+		// 标 need_manual 归入「待人工」，避免周常固定误报 task_fail。
+		res["need_manual"] = true
+		svcLog("[weekly] 鸿蒙每周实践未就绪（待重试）: %s", msg)
 		steps = append(steps, map[string]any{"name": "鸿蒙每周实践", "ok": false, "msg": msg, "detail": res})
 	}
 
@@ -4705,9 +4715,10 @@ issueStep:
 			svcLog("[weekly] AI云原生提Issue需人工: %s", msg)
 			steps = append(steps, map[string]any{"name": "AI云原生提Issue", "ok": false, "msg": msg, "detail": res})
 		} else if pending, _ := res["pending_check"].(bool); pending {
+			// 同每日：Issue 已提交，只等 aidevbp 结算，不算失败。
 			msg, _ := res["msg"].(string)
-			svcLog("[weekly] AI云原生提Issue待结算: %s", msg)
-			steps = append(steps, map[string]any{"name": "AI云原生提Issue", "ok": false, "msg": msg, "detail": res})
+			svcLog("[weekly] AI云原生提Issue已提交待结算: %s", msg)
+			steps = append(steps, map[string]any{"name": "AI云原生提Issue", "ok": true, "msg": "Issue 已提交，待平台结算（重跑会自动跳过）", "detail": res})
 		} else {
 			msg, _ := res["msg"].(string)
 			if msg == "" {

@@ -32,6 +32,25 @@ fi
 
 log "=== 每周任务开始 ==="
 overall=0
+batch_started=$SECONDS
+# Suppress per-account notifications; notify once after the complete batch.
+export HWCLOUD_NOTIFY_SUPPRESS=1
+batch_results=$(mktemp "$HWCLOUD_HOME/logs/notify-results.XXXXXX") || exit 2
+trap 'rm -f "$batch_results"' EXIT
+record_result() {
+    printf '%s' "$out" | python3 -c '
+import json,sys
+try:
+    result=json.load(sys.stdin)
+    good=isinstance(result,dict) and result.get("ok") is True and not result.get("error")
+except Exception:
+    good=False
+ok=good and sys.argv[2]=="0"
+print(json.dumps({"id":sys.argv[1],"ok":ok}))
+sys.exit(0 if ok else 1)
+' "$acc" "$rc" >> "$batch_results"
+}
+
 
 # 账号顺序随机化 + 每账号随机延时，见 hwcloud-lib.sh。
 # 周常比日常更重（要开浏览器报名赛事），延时的上限也放宽一些。
@@ -57,6 +76,7 @@ for acc in $(random_accounts); do
         echo "$(date '+%Y-%m-%d %H:%M:%S') 会话无法自动恢复，需要重新登录" \
             > "$d/state/NEED_MANUAL_LOGIN"
         overall=1
+        out='{}'; rc=1; record_result || :
         rm -f /tmp/kaw.$$
         continue
     fi
@@ -70,8 +90,14 @@ for acc in $(random_accounts); do
     # 统一调 `weekly` 后，加任务只需要改 runWeekly 一处。
     #
     # `2>/dev/null` 而不是 `2>&1`：svcLog 写 stderr，stdout 只有结果 JSON。
-    out=$(HWCLOUD_ACCOUNT="$acc" "$BIN" weekly 2>/dev/null)
+    # 单账号限时 30 分钟。
+    #
+    # 周常步骤重（云实验 + 提Issue + Star + 活动 + 赛事 + 鸿蒙云端实践），
+    # 正常 8~15 分钟。2026-12-07 大号跑了 10 分钟以上，没有单号限时的话
+    # 一个卡死账号会耗尽 systemd 的 3600s 窗口，把后面账号挤掉。
+    out=$(HWCLOUD_ACCOUNT="$acc" timeout 1800 "$BIN" weekly 2>/dev/null)
     rc=$?
+    record_result || overall=1
     summary=$(echo "$out" | python3 -c '
 import json,sys
 try:
@@ -90,5 +116,15 @@ for s in d.get("steps",[]):
 done
 
 log "=== 每周任务结束 (overall=$overall) ==="
+# Pass only completion metadata, never rerun business to recover a notification.
+if [ -s "$batch_results" ]; then
+    python3 -c '
+import json,sys
+rows=[json.loads(line) for line in open(sys.argv[1])]
+print(json.dumps({"ok":all(row["ok"] for row in rows),"accounts":rows}))
+' "$batch_results" | HWCLOUD_NOTIFY_SUPPRESS=0 "$BIN" notify --task weekly --account all --elapsed "$((SECONDS-batch_started))s" >> "$LOG" 2>&1
+    if [ $? -ne 0 ]; then log "WARN: 批次通知处理失败（不改变业务退出码）"; fi
+fi
+
 tail -n 500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
 exit $overall
