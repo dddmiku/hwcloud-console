@@ -110,6 +110,7 @@ func RunCloudPractice(headless bool) (map[string]any, error) {
 	//   最后误报成「环境 12 分钟未就绪」。
 	//   所以每轮先尝试关掉「取消」/「稍后」/「关闭」，再判断状态。
 	ready := false
+	envErr := ""
 	deadline := time.Now().Add(12 * time.Minute)
 	lastText := ""
 	dismissedUpgrade := false
@@ -146,6 +147,21 @@ func RunCloudPractice(headless bool) (map[string]any, error) {
 			continue
 		}
 		lastText = b
+		// 失败弹窗必须先判掉，否则「环境准备中」消失后会被后面的
+		// 「剩余核时/环境运行中」误判成就绪。
+		//
+		// 2026-12-09 实测：点同意后弹出「连接错误 / 未找到AI开发者空间模板」，
+		// 页面里没有「环境准备中」，旧逻辑直接跳到下面的就绪判断 ——
+		// 而某些残留文案里带「剩余核时」，于是被误判成 ready=true，
+		// 周常记「环境已就绪」并算成功，实际环境根本没起来，
+		// 成长中心「每周实践一次鸿蒙案例」永远是 0/1。
+		if strings.Contains(b, "未找到AI开发者空间模板") ||
+			strings.Contains(b, "连接错误") ||
+			strings.Contains(b, "环境创建失败") ||
+			strings.Contains(b, "创建失败") {
+			envErr = clipRunes(strings.TrimSpace(b), 300)
+			break
+		}
 		if strings.Contains(b, "环境准备中") {
 			continue
 		}
@@ -161,8 +177,11 @@ func RunCloudPractice(headless bool) (map[string]any, error) {
 	}
 
 	msg := "环境未在 12 分钟内就绪（DevSpace 侧较慢，可稍后重试）"
+	if envErr != "" {
+		msg = "DevSpace 环境创建失败：" + envErr
+	}
 	if ready {
-		msg = "环境已就绪，云端实践已触发"
+		msg = "环境已就绪"
 	}
 	out := map[string]any{
 		"ok":               ready,
@@ -170,6 +189,9 @@ func RunCloudPractice(headless bool) (map[string]any, error) {
 		"env_ready":        ready,
 		"dismissed_upgrade": dismissedUpgrade,
 		"msg":              msg,
+	}
+	if envErr != "" {
+		out["env_error"] = envErr
 	}
 	if !ready && lastText != "" {
 		out["page_hint"] = clipRunes(lastText, 300)

@@ -4647,14 +4647,28 @@ issueStep:
 		svcLog("[weekly] 鸿蒙每周实践失败: %v", err)
 		steps = append(steps, map[string]any{"name": "鸿蒙每周实践", "ok": false, "msg": err.Error()})
 	} else if ok, _ := res["ok"].(bool); ok {
-		svcLog("[weekly] 鸿蒙每周实践已启动：环境已就绪")
-		steps = append(steps, map[string]any{"name": "鸿蒙每周实践", "ok": true, "msg": "环境已就绪", "detail": res})
+		// 「环境已就绪」只是前提条件，不等于任务完成。
+		//
+		// 成长中心的判定是 external_report：必须在 DevSpace 作业中心里
+		// 完成项目创建 + git 仓代码拉取 + 编译打包，由环境内部上报。
+		// 只把环境拉起来不会让任务变 1/1（2026-11-23~12-09 实测：四个
+		// 账号每周都「环境已就绪」，但成长中心始终 0/1）。
+		//
+		// 这里如实标注：环境就绪算本步骤可达，但任务是否完成要看
+		// 成长中心状态；未完成时归入「待人工」，不谎报成功。
+		svcLog("[weekly] 鸿蒙每周实践：环境已就绪，但任务需在作业中心完成项目创建+git拉取+编译打包")
+		res["need_manual"] = true
+		steps = append(steps, map[string]any{
+			"name": "鸿蒙每周实践", "ok": false,
+			"msg":    "环境已就绪；需在 DevSpace 作业中心完成项目创建+git拉取+编译打包（成长中心按此判定）",
+			"detail": res,
+		})
 	} else {
 		msg, _ := res["msg"].(string)
-		// 「环境未在 12 分钟内就绪」是 DevSpace 侧慢，不是任务逻辑失败；
-		// 标 need_manual 归入「待人工」，避免周常固定误报 task_fail。
+		// 「环境未就绪 / 模板缺失」不是任务逻辑失败，标 need_manual
+		// 归入「待人工」，避免周常固定误报 task_fail。
 		res["need_manual"] = true
-		svcLog("[weekly] 鸿蒙每周实践未就绪（待重试）: %s", msg)
+		svcLog("[weekly] 鸿蒙每周实践未就绪: %s", msg)
 		steps = append(steps, map[string]any{"name": "鸿蒙每周实践", "ok": false, "msg": msg, "detail": res})
 	}
 
