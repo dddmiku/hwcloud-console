@@ -252,21 +252,37 @@ func dismissGitcodeGuide(page playwright.Page) {
 }
 
 // clickGitcodeStar 点击仓库页的 Star 按钮。返回点击前后的按钮文案。
+//
+// 2026-12-10 根因修复：GitCode 仓库页现在有**两个** .status-btn ——
+// 一个 0x0 的隐藏副本（文字恰好是 "Star"）和一个可见的（文字 "Star 324"）。
+// 旧实现用 XPath 匹配「span 文字恰好等于 Star」再取 [last()]，
+// 实际选中的是隐藏副本，Playwright click 等 8 秒超时、BoundingBox 为 nil，
+// 于是每个候选仓库白耗 ~14 秒；75 个候选仓跑不完 8 分钟看门狗，
+// 表现为「鸿蒙 Star 浏览器流程 8 分钟未完成」。
+//
+// 现在改成与 task/star.go 相同的做法：在 JS 里挑可见的 .status-btn，
+// 直接调 el.click()（按钮是 0x0 折叠容器，Playwright 的 click 本来也点不到）。
 func clickGitcodeStar(page playwright.Page) (before, after string, err error) {
 	before, _ = starButtonState(page)
-	loc := page.Locator(`xpath=(//div[contains(@class,'status-btn') and .//span[normalize-space(text())='Star']])[last()]`)
-	n, _ := loc.Count()
-	if n == 0 {
-		return before, "", fmt.Errorf("未找到 Star 按钮（当前 %q）", before)
+	res, err := page.Evaluate(`() => {
+		const els = [...document.querySelectorAll('div.status-btn')]
+			.filter(e => e.getBoundingClientRect().width > 0);
+		if (!els.length) return 'no-visible-btn';
+		const s = els[els.length - 1];
+		const t = (s.innerText || '').replace(/\s+/g, ' ').trim();
+		if (/^starred/i.test(t)) return 'already:' + t;
+		s.click();
+		return 'clicked:' + t;
+	}`)
+	if err != nil {
+		return before, "", err
 	}
-	if err := loc.First().Click(playwright.LocatorClickOptions{Timeout: playwright.Float(8000)}); err != nil {
-		box, _ := loc.First().BoundingBox()
-		if box == nil {
-			return before, "", err
-		}
-		if err2 := page.Mouse().Click(box.X+box.Width/2, box.Y+box.Height/2); err2 != nil {
-			return before, "", err
-		}
+	action, _ := res.(string)
+	if action == "no-visible-btn" {
+		return before, "", fmt.Errorf("未找到可见的 Star 按钮（当前 %q）", before)
+	}
+	if strings.HasPrefix(action, "already:") {
+		return before, strings.TrimPrefix(action, "already:"), nil
 	}
 	page.WaitForTimeout(4500)
 	after, _ = starButtonState(page)

@@ -4310,10 +4310,20 @@ func (s *Server) runDaily() map[string]any {
 
 	// 用精确 tag 判断，避免与周常「每周Star一个Agent开发实践中心代码仓」混淆。
 	if !skipIfDone("鸿蒙Star", huawei.TagHMStarCaseRepo) {
-		svcLog("[daily] 步骤5/6 鸿蒙 Star 案例仓（浏览器）…")
+		// 2026-12-10 改回纯协议实现。
+		//
+		// 为什么不再用浏览器版：浏览器版要起 Chromium + 预检登录态 +
+		// 逐仓打开页面读按钮，单账号 3 分钟起步，还带 8 分钟看门狗；
+		// 12-05~12-10 每天都有一两个账号被看门狗判死（rc=1，推送失败）。
+		// 实测纯协议 POST /api/v2/projects/<id>/star + 显式 check 后，
+		// 成长中心「Star一个鸿蒙案例代码仓」正常变 1/1（2026-12-10 验证）。
+		//
+		// 选仓也修了：旧逻辑按「星数最少」猜未 star 的仓库，会挑中已 star 的，
+		// POST 幂等返回 200 但核验永远不过；现在用 web-api 的 starred 字段判断。
+		svcLog("[daily] 步骤5/6 鸿蒙 Star 案例仓（纯协议）…")
 		if sess, err := huawei.NewForAccount(stateDir); err != nil {
 			steps = append(steps, map[string]any{"name": "鸿蒙Star", "ok": false, "msg": err.Error()})
-		} else if res, err := s.runHarmonyStarBrowserWithRelogin(sess, stateDir); err != nil {
+		} else if res, err := s.runHarmonyStarWithRelogin(sess, stateDir); err != nil {
 			svcLog("[daily] 鸿蒙Star失败: %v", err)
 			steps = append(steps, map[string]any{"name": "鸿蒙Star", "ok": false, "msg": err.Error()})
 		} else if done, _ := res["completed"].(bool); done || res["already"] == true {

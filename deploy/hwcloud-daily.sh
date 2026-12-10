@@ -13,7 +13,7 @@
 #   早先这里是 `sign` + `devspace` + 查文章状态 三条命令拼起来的，
 #   后来在 runDaily 里加了「鸿蒙浏览 / 鸿蒙 Star」两个任务，
 #   但脚本没跟着改 —— 结果定时任务天天「成功」，面板上的每日任务
-#   却一直没做（实测某个账号的鸿蒙浏览、鸿蒙Star 长期未完成）。
+#   却一直没做（实测 15730639941 的鸿蒙浏览、鸿蒙Star 长期未完成）。
 #   现在统一调 `hwcloud daily`，和面板上那个「一键日常」走同一份逻辑，
 #   以后加任务只需要改 runDaily 一处。
 #
@@ -46,6 +46,25 @@ fi
 
 log "=== 每日任务开始 ==="
 overall=0
+batch_started=$SECONDS
+# Suppress per-account notifications; notify once after the complete batch.
+export HWCLOUD_NOTIFY_SUPPRESS=1
+batch_results=$(mktemp "$HWCLOUD_HOME/logs/notify-results.XXXXXX") || exit 2
+trap 'rm -f "$batch_results"' EXIT
+record_result() {
+    printf '%s' "$out" | python3 -c '
+import json,sys
+try:
+    result=json.load(sys.stdin)
+    good=isinstance(result,dict) and result.get("ok") is True and not result.get("error")
+except Exception:
+    good=False
+ok=good and sys.argv[2]=="0"
+print(json.dumps({"id":sys.argv[1],"ok":ok}))
+sys.exit(0 if ok else 1)
+' "$acc" "$rc" >> "$batch_results"
+}
+
 
 # 账号顺序随机化 + 每账号随机延时。
 # 原因见 hwcloud-lib.sh：固定顺序是明显的机器特征，
@@ -78,6 +97,7 @@ for acc in $(random_accounts); do
         echo "$(date '+%Y-%m-%d %H:%M:%S') 会话无法自动恢复，需要重新登录" \
             > "$d/state/NEED_MANUAL_LOGIN"
         overall=1
+        out='{}'; rc=1; record_result || :
         rm -f /tmp/ka.$$
         continue
     fi
@@ -94,7 +114,7 @@ for acc in $(random_accounts); do
     # 实测日志里全是「(输出非 JSON)」。
     # 单账号限时 20 分钟。
     #
-    # 为什么必须限时：2026-11-14 实测某账号的鸿蒙 Star 卡了 47 分钟，
+    # 为什么必须限时：2026-11-14 实测 15730639941 的鸿蒙 Star 卡了 47 分钟，
     # 把整个 daily 窗口（systemd TimeoutStartSec=3600）耗尽，systemd 触发
     # "start operation timed out" 直接 TERM 掉主进程，后面两个账号根本没跑。
     # 一个账号卡死不该让整批失败 —— 单独限时，超时就把这个号标记失败继续下一个。
@@ -105,8 +125,10 @@ for acc in $(random_accounts); do
     if [ $rc -eq 124 ]; then
         log "[$acc] daily 超时（20 分钟），跳过该账号继续下一个"
         overall=1
+        record_result || :
         continue
     fi
+    record_result || overall=1
     # 结果是一大坨 JSON，只取 msg 和失败项，避免日志被撑爆
     summary=$(echo "$out" | python3 -c '
 import json,sys
@@ -117,7 +139,9 @@ except Exception:
 print(d.get("msg",""))
 for s in d.get("steps",[]):
     if not s.get("ok"):
-        print("  ✗ %s: %s" % (s.get("name"), s.get("msg","")[:80]))
+        det = s.get("detail") or {}
+        mark = "△" if det.get("need_manual") else "✗"
+        print("  %s %s: %s" % (mark, s.get("name"), s.get("msg","")[:80]))
 ' 2>/dev/null)
     log "[$acc] daily(rc=$rc): $(echo "$summary" | tr '\n' ' ' | head -c 400)"
     if [ $rc -ne 0 ]; then
@@ -126,5 +150,15 @@ for s in d.get("steps",[]):
 done
 
 log "=== 每日任务结束 (overall=$overall) ==="
+# Pass only completion metadata, never rerun business to recover a notification.
+if [ -s "$batch_results" ]; then
+    python3 -c '
+import json,sys
+rows=[json.loads(line) for line in open(sys.argv[1])]
+print(json.dumps({"ok":all(row["ok"] for row in rows),"accounts":rows}))
+' "$batch_results" | HWCLOUD_NOTIFY_SUPPRESS=0 "$BIN" notify --task daily --account all --elapsed "$((SECONDS-batch_started))s" >> "$LOG" 2>&1
+    if [ $? -ne 0 ]; then log "WARN: 批次通知处理失败（不改变业务退出码）"; fi
+fi
+
 tail -n 500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
 exit $overall

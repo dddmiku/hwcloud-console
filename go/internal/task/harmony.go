@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -359,20 +360,37 @@ func HarmonyStarStatus(sess *huawei.Session) (map[string]any, error) {
 
 // GitCode 的 star 接口是纯协议的：
 //
-//	POST https://gitcode.com/api/v2/projects/<id>/star
+//	POST https://web-api.gitcode.com/api/v2/projects/<id>/star
 //
 // 实测 200 + {"star_count": N}，星数立刻 +1，不需要点页面上的按钮。
 // 这个接口只认 Cookie（GITCODE_ACCESS_TOKEN 那个 JWT 已过期时也能用，
 // 会话 cookie 还有效就行）。
 //
+// 2026-12-10 实测：/api/v2 项目接口已从 gitcode.com 迁到 web-api 子域。
+// gitcode.com/api/v2/projects/<id>/star 现在返回 404，
+// web-api.gitcode.com 上同样的路径返回 200。组织仓库列表仍在 gitcode.com。
+//
 // 找仓库用：GET /api/v5/orgs/<org>/repos?page=1&per_page=100
+// 查「本账号是否已 star」用：GET web-api/api/v2/projects/<id>（返回 starred 字段）
 
 const (
-	gitcodeAPI   = "https://gitcode.com"
-	gitcodeUA    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+	gitcodeAPI    = "https://gitcode.com"
+	gitcodeWebAPI = "https://web-api.gitcode.com"
+	gitcodeUA     = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
 		"(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
 	harmonyOrg = "harmony-practice-center"
 )
+
+// gitcodeHostFor 按路径选择 GitCode 的 API 主机。
+//
+// /api/v2 项目相关接口（详情、star/unstar）在 web-api 子域；
+// /api/v5 组织接口在 gitcode.com 主站。混用会拿到 404/401。
+func gitcodeHostFor(path string) string {
+	if strings.HasPrefix(path, "/api/v2/") {
+		return gitcodeWebAPI
+	}
+	return gitcodeAPI
+}
 
 // gitcodeRepo 组织仓库的简要信息
 type gitcodeRepo struct {
@@ -425,7 +443,8 @@ func gitcodeCall(cookie, path, method string, body any) (int, []byte, error) {
 		}
 		rd = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequest(method, gitcodeAPI+path, rd)
+	host := gitcodeHostFor(path)
+	req, err := http.NewRequest(method, host+path, rd)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -444,6 +463,32 @@ func gitcodeCall(cookie, path, method string, body any) (int, []byte, error) {
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	return resp.StatusCode, raw, err
+}
+
+// gitcodeProjectStarred 查某个仓库当前账号是否已经 star 过。
+//
+// 为什么要查：仓库列表的 stargazers_count 是全局星数，和本账号无关。
+// 旧实现按「星数最少」猜未 star 的仓库，经常挑中已 star 的，
+// POST /star 对已 star 的仓库是幂等的（返回 200 但不新增），
+// 于是核验一直不过、任务天天失败。
+//
+// web-api 的项目详情里 starred 才是本账号维度的准确值。
+func gitcodeProjectStarred(cookie string, id int) (bool, error) {
+	st, raw, err := gitcodeCall(cookie,
+		fmt.Sprintf("/api/v2/projects/%d", id), http.MethodGet, nil)
+	if err != nil {
+		return false, err
+	}
+	if st != http.StatusOK {
+		return false, fmt.Errorf("项目详情 HTTP %d: %s", st, harmonyClip(string(raw)))
+	}
+	var p struct {
+		Starred bool `json:"starred"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return false, fmt.Errorf("解析项目详情失败: %v", err)
+	}
+	return p.Starred, nil
 }
 
 // listGitcodeRepos 列组织的仓库。
@@ -554,12 +599,68 @@ func RunHarmonyStar(sess *huawei.Session, stateDir string) (map[string]any, erro
 		return nil, fmt.Errorf("组织 %s 下没有仓库", harmonyOrg)
 	}
 
-	// 星数最少的最可能是没 star 过的
-	target := repos[0]
-	for _, r := range repos[1:] {
-		if r.Stars < target.Stars {
-			target = r
+	// 逐个查本账号维度的 starred，挑第一个真正没 star 的。
+	//
+	// 不能用「星数最少」猜：stargazers_count 是全局星数，与账号无关；
+	// 对已 star 的仓库 POST /star 是幂等的（200 但不新增），
+	// 于是永远核验不过。这是 2026-12-10 定位到的每日失败根因之一。
+	//
+	// 查询顺序按星数升序：案例仓里星数少的通常是新建的、更可能没 star 过，
+	// 实测首个未 star 仓库排在第 3 个，平均 2-3 次查询就能命中，
+	// 不必把 75 个仓库全查一遍（每个查询 ~0.3s）。
+	//
+	// 「组织介绍」（path=org-desc）不是案例仓，跳过。
+	// 查询失败（网络抖动）不直接判死：记为跳过，继续看下一个。
+	ordered := make([]gitcodeRepo, 0, len(repos))
+	for _, r := range repos {
+		if r.Name == "组织介绍" || strings.HasSuffix(strings.TrimSuffix(r.HTMLURL, "/"), "/org-desc") {
+			continue
 		}
+		ordered = append(ordered, r)
+	}
+	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].Stars < ordered[j].Stars })
+
+	var target *gitcodeRepo
+	skipped := 0
+	var lastErr error
+	for i := range ordered {
+		r := &ordered[i]
+		starred, serr := gitcodeProjectStarred(cookie, r.ID)
+		if serr != nil {
+			// 401 说明 GitCode 会话过期 —— 立刻带上过期前缀返回，
+			// 让上层触发一次自动重登（不要当成普通网络抖动跳过）。
+			if strings.Contains(serr.Error(), "HTTP 401") {
+				return nil, fmt.Errorf("%s%s", errGitCodeExpired, serr.Error())
+			}
+			lastErr = serr
+			skipped++
+			continue
+		}
+		if starred {
+			continue
+		}
+		target = r
+		break
+	}
+	if target == nil {
+		if skipped > 0 && lastErr != nil {
+			return nil, fmt.Errorf("查询仓库 star 状态失败: %v", lastErr)
+		}
+		// 全部案例仓都已 star —— 今天没有可新增的，但任务可能还没结算。
+		// 直接触发一次核验，让华为云按现状判定（幂等）。
+		chkDone, detail, cerr := checkHarmonyGitcodeStar(c)
+		out := map[string]any{
+			"task_key":  "gitcode-star",
+			"already":   true,
+			"reason":    "all_starred",
+			"completed": chkDone,
+			"check":     detail,
+			"msg":       "候选仓库均已 Star，今日无可新增",
+		}
+		if cerr != nil {
+			out["check_error"] = cerr.Error()
+		}
+		return out, nil
 	}
 
 	before := target.Stars
@@ -583,13 +684,22 @@ func RunHarmonyStar(sess *huawei.Session, stateDir string) (map[string]any, erro
 	}
 	_ = json.Unmarshal(raw, &starResp)
 
+	// POST 成功后必须复查 starred：星数是全局值，可能本来就有别人在加，
+	// 只有本账号的 starred 从 false 变 true 才算真的点上了。
+	starOK := false
+	if starredNow, serr := gitcodeProjectStarred(cookie, target.ID); serr == nil {
+		starOK = starredNow
+	} else {
+		starOK = starResp.StarCount > before
+	}
+
 	out := map[string]any{
 		"task_key":     "gitcode-star",
 		"repo":         target.Name,
 		"url":          target.HTMLURL,
 		"stars_before": before,
 		"stars_after":  starResp.StarCount,
-		"star_ok":      starResp.StarCount > before,
+		"star_ok":      starOK,
 	}
 
 	// 关键一步：触发华为云核验。
@@ -663,14 +773,64 @@ func RunHarmonyStar(sess *huawei.Session, stateDir string) (map[string]any, erro
 		if chk.Completed {
 			return out, nil
 		}
-		// 有 failed 说明是真的失败（不是同步延迟），重试也没用
+		// 有 failed 说明是真的失败（不是同步延迟），重试也没用。
+		// 但若 Star 本身点成功了，仍标 pending_check —— 动作已完成，
+		// 只是平台侧判定失败，交给上层按「待人工/待重试」处理，
+		// 不能因为核验结果把已完成的 Star 动作重复执行（重复点=取消）。
 		if len(chk.Progress.Failed) > 0 {
+			if ok, _ := out["star_ok"].(bool); ok {
+				out["pending_check"] = true
+			}
 			return out, nil
 		}
 	}
 
 	out["check_attempts"] = attempts
+	// Star 已经点上了，只是华为云侧还没同步完。
+	// 标 pending_check 让上层按「动作完成、等结算」处理，不算失败。
+	// 下次重跑开头的任务状态查询会直接判定完成，不会重复点。
+	if ok, _ := out["star_ok"].(bool); ok {
+		out["pending_check"] = true
+	}
 	return out, nil
+}
+
+// checkHarmonyGitcodeStar 触发一次华为云对 GitCode Star 的核验。
+//
+// external_check 类任务不会自动轮询，必须显式提交 action=check。
+// 返回 (completed, 明细, 错误)；错误只代表调用失败，不代表任务未完成。
+func checkHarmonyGitcodeStar(c *harmonyClient) (bool, map[string]any, error) {
+	st, raw, err := c.call("/api/growth/tasks/gitcode-star/submit", http.MethodPost,
+		map[string]any{"case_id": nil, "payload": map[string]any{"action": "check"}})
+	if err != nil {
+		return false, nil, err
+	}
+	if st != http.StatusOK {
+		return false, map[string]any{"http_status": st, "raw": harmonyClip(string(raw))}, nil
+	}
+	var chk struct {
+		Completed      bool   `json:"completed"`
+		AlreadyAwarded bool   `json:"already_awarded_today"`
+		AwardStatus    string `json:"award_status"`
+		Points         any    `json:"points"`
+		Progress       struct {
+			Matched []string `json:"matched"`
+			Missing []string `json:"missing"`
+			Failed  []string `json:"failed"`
+		} `json:"progress"`
+	}
+	if err := json.Unmarshal(raw, &chk); err != nil {
+		return false, map[string]any{"raw": harmonyClip(string(raw))}, nil
+	}
+	return chk.Completed, map[string]any{
+		"completed":       chk.Completed,
+		"already_awarded": chk.AlreadyAwarded,
+		"award_status":    chk.AwardStatus,
+		"points":          chk.Points,
+		"matched":         chk.Progress.Matched,
+		"missing":         chk.Progress.Missing,
+		"failed":          chk.Progress.Failed,
+	}, nil
 }
 
 // IsGitCodeExpired 判断错误是否为 GitCode 会话过期。

@@ -107,7 +107,9 @@ except Exception:
 print(d.get("msg",""))
 for s in d.get("steps",[]):
     if not s.get("ok"):
-        print("  ✗ %s: %s" % (s.get("name"), s.get("msg","")[:80]))
+        det = s.get("detail") or {}
+        mark = "△" if det.get("need_manual") else "✗"
+        print("  %s %s: %s" % (mark, s.get("name"), s.get("msg","")[:80]))
 ' 2>/dev/null)
     log "[$acc] weekly(rc=$rc): $(echo "$summary" | tr '\n' ' ' | head -c 500)"
     if [ $rc -ne 0 ]; then
