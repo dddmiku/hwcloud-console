@@ -1700,14 +1700,16 @@ func (s *Server) startBatchJob(name string) (*jobState, error) {
 
 			// 2026-11-23：每个账号跑完后现查积分写缓存（显式更新时机）。
 			// keepalive 不产积分，跳过。
+			// 注意 results 里存的是结构体副本，积分要写回切片元素，
+			// 否则推送读到的 PointsAfter 永远是 0。
 			if name != "keepalive" {
 				if pts, ok := refreshAccountBeans(acc.ID); ok {
-					ar.PointsAfter = pts
+					results[len(results)-1].PointsAfter = pts
 				}
 			}
-			if ar.PointsAfter == 0 {
+			if results[len(results)-1].PointsAfter == 0 {
 				if e, ok := cachedPointsEntry(acc.ID); ok {
-					ar.PointsAfter = e.Points
+					results[len(results)-1].PointsAfter = e.Points
 				}
 			}
 
@@ -3989,14 +3991,16 @@ func RunBatchForCLI(name string) (result map[string]any) {
 		// 2026-11-23：每个账号跑完后现查积分写缓存（显式更新时机）。
 		// CLI 是独立进程，写进 points_cache.json 后面板进程直接能读到新值。
 		// keepalive 不产积分，跳过。
+		// 注意 results 里存的是结构体副本，积分要写回切片元素，
+		// 否则推送读到的 PointsAfter 永远是 0。
 		if name != "keepalive" {
 			if pts, ok := refreshAccountBeans(acc.ID); ok {
-				ar.PointsAfter = pts
+				results[len(results)-1].PointsAfter = pts
 			}
 		}
-		if ar.PointsAfter == 0 {
+		if results[len(results)-1].PointsAfter == 0 {
 			if e, ok := cachedPointsEntry(acc.ID); ok {
-				ar.PointsAfter = e.Points
+				results[len(results)-1].PointsAfter = e.Points
 			}
 		}
 
