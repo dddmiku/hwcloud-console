@@ -1310,10 +1310,8 @@ func (s *Server) notifyJobDone(n *jobNotify) {
 		return
 	}
 
-	status := "成功"
 	event := "task_done"
 	if resultFailed(n.Result) || n.ErrMsg != "" {
-		status = "失败"
 		event = "task_fail"
 	}
 	if event == "task_done" && !cfg.Events.TaskDone {
@@ -1323,60 +1321,10 @@ func (s *Server) notifyJobDone(n *jobNotify) {
 		return
 	}
 
-	// 正文只报积分，不带任务步骤明细 —— 细节面板上看得到，
-	// 推送到微信是为了「跑完一眼知道每个号多少分」。
-	// 多账号时逐行列出并给合计；单账号就只一行。
-	beanLines, beanTotal, beanAny := s.pushBeanLines(n)
-
-	var b strings.Builder
-	// 换行用 LF 常量拼接，不在源码里写转义（外部脚本处理时会吞反斜杠）。
-	b.WriteString(n.Label)
-	b.WriteString(" ")
-	b.WriteString(status)
-	b.WriteString(LF)
-
-	// 逐账号积分：一行一个，最后给总数
-	for _, bl := range beanLines {
-		b.WriteString("  ")
-		b.WriteString(bl.Label)
-		b.WriteString("：")
-		if bl.OK {
-			fmt.Fprintf(&b, "%d", bl.Beans)
-		} else {
-			b.WriteString("—（未知）")
-		}
-		b.WriteString(LF)
-	}
-	if len(beanLines) > 1 && beanAny {
-		if allBeansKnown(beanLines) {
-			fmt.Fprintf(&b, "  合计：%d", beanTotal)
-		} else {
-			fmt.Fprintf(&b, "  已知部分合计：%d（含未知账号）", beanTotal)
-		}
-		b.WriteString(LF)
-	}
-
-	fmt.Fprintf(&b, "耗时：%s", n.Elapsed.Round(time.Second))
-	b.WriteString(LF)
-	if n.ErrMsg != "" {
-		fmt.Fprintf(&b, "错误：%s", clipStr(n.ErrMsg, 120))
-		b.WriteString(LF)
-	}
-	fmt.Fprintf(&b, "时间：%s", time.Now().Format("01-02 15:04"))
-
-	title := fmt.Sprintf("【hwcloud】%s 积分 %s", n.Label, status)
-	if beanAny {
-		if len(beanLines) == 1 {
-			title = fmt.Sprintf("【hwcloud】%s 积分 %d", beanLines[0].Label, beanLines[0].Beans) + "（" + status + "）"
-		} else {
-			if allBeansKnown(beanLines) {
-				title = fmt.Sprintf("【hwcloud】积分合计 %d（%s %s）", beanTotal, n.Label, status)
-			} else {
-				title = fmt.Sprintf("【hwcloud】已知部分积分 %d（%s %s）", beanTotal, n.Label, status)
-			}
-		}
-	}
-	if err := sendPushPlus(cfg.Token, title, b.String(), cfg.Topic); err != nil {
+	// 2026-12-10 起推送改成「任务明细 + 积分前后对比」的结构化样式，
+	// 见 notify_format.go。这里只负责选事件、发出去。
+	title, content := s.buildPushText(n)
+	if err := sendPushPlus(cfg.Token, title, content, cfg.Topic); err != nil {
 		svcLog("[pushplus] 推送失败（%s）：%v", event, err)
 		return
 	}
@@ -1398,62 +1346,6 @@ func pushWorthyTask(name string) bool {
 		return true
 	}
 	return false
-}
-
-// beanLine 是推送里「一个账号一行」的数据。
-type beanLine struct {
-	Label string // 备注(手机号) 或 手机号
-	Beans int
-	OK    bool // false 表示取不到积分（离线/接口失败）
-}
-
-// pushBeanLines 返回本次任务涉及账号的积分明细。
-//
-// 单个账号任务：只返回该账号一行。
-// 全部账号任务（Account == "all"）：返回每个账号一行，外加总数。
-//
-// 取不到积分的账号（离线/接口失败）标记 OK=false，正文里显示「—」，
-// 不参与总数 —— 显示 0 会让人误以为积分归零。
-func (s *Server) pushBeanLines(n *jobNotify) (lines []beanLine, total int, anyOK bool) {
-	if n.Account != batchAllID {
-		label := accountLabelForNotify(s, n.Account)
-		if label == "" {
-			label = "默认账号"
-		}
-		if beans, ok := s.beansForNotify(n.Account); ok {
-			return []beanLine{{Label: label, Beans: beans, OK: true}}, beans, true
-		}
-		return []beanLine{{Label: label, OK: false}}, 0, false
-	}
-	// 全部账号：逐个列
-	selected := map[string]bool{}
-	if raw, err := json.Marshal(n.Result["accounts"]); err == nil {
-		var accounts []struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal(raw, &accounts) == nil {
-			for _, account := range accounts {
-				selected[account.ID] = true
-			}
-		}
-	}
-	for _, a := range s.store.List() {
-		if len(selected) > 0 && !selected[a.ID] {
-			continue
-		}
-		label := a.ID
-		if a.Remark != "" {
-			label = a.Remark
-		}
-		if beans, ok := s.beansForNotify(a.ID); ok {
-			lines = append(lines, beanLine{Label: label, Beans: beans, OK: true})
-			total += beans
-			anyOK = true
-		} else {
-			lines = append(lines, beanLine{Label: label, OK: false})
-		}
-	}
-	return lines, total, anyOK
 }
 
 // beansForNotify 通知用的积分：优先现查（这是任务刚结束的显式时机），
@@ -1484,20 +1376,6 @@ func (s *Server) beansForNotify(id string) (int, bool) {
 		return e.Points, true
 	}
 	return 0, false
-}
-
-// accountLabelForNotify 把账号 ID 换成「备注(手机号)」，没有备注就用手机号。
-func accountLabelForNotify(s *Server, id string) string {
-	if id == "" || id == batchAllID {
-		return ""
-	}
-	if acc, ok := s.store.Get(id); ok {
-		if acc.Remark != "" {
-			return acc.Remark + "(" + acc.ID + ")"
-		}
-		return acc.ID
-	}
-	return id
 }
 
 // batchAllID 是「全部账号」的虚拟账号 ID。
@@ -1682,11 +1560,16 @@ func (s *Server) startBatchJob(name string) (*jobState, error) {
 
 		// 按账号聚合结果，最后一次性写进 job.Result。
 		type acctResult struct {
-			ID     string   `json:"id"`
-			Remark string   `json:"remark,omitempty"`
-			OK     bool     `json:"ok"`
-			Msg    string   `json:"msg"`
-			Steps  []string `json:"steps,omitempty"`
+			ID           string           `json:"id"`
+			Remark       string           `json:"remark,omitempty"`
+			Username     string           `json:"username,omitempty"`
+			Phone        string           `json:"phone,omitempty"`
+			OK           bool             `json:"ok"`
+			Msg          string           `json:"msg"`
+			PointsBefore int              `json:"points_before,omitempty"`
+			PointsAfter  int              `json:"points_after,omitempty"`
+			Steps        []string         `json:"steps,omitempty"`
+			StepDetails  []map[string]any `json:"step_details,omitempty"`
 		}
 		results := make([]acctResult, 0, len(list))
 		succeeded := 0
@@ -1700,7 +1583,13 @@ func (s *Server) startBatchJob(name string) (*jobState, error) {
 			s.setJobStep(jobID, stepMsg)
 			svcLog("[batch] %s %s", jobID, stepMsg)
 
-			ar := acctResult{ID: acc.ID, Remark: acc.Remark}
+			ar := acctResult{ID: acc.ID, Remark: acc.Remark, Username: acc.Username, Phone: acc.Phone}
+
+			// 记录执行前积分（供推送「3810 → 3920」）。
+			// 现查失败留空，推送显示「—」，不硬编 0。
+			if pts, ok := s.beansForNotify(acc.ID); ok {
+				ar.PointsBefore = pts
+			}
 
 			// 每个账号包一层 recover：一个号 panic 不能拖垮整批。
 			func() {
@@ -1785,7 +1674,10 @@ func (s *Server) startBatchJob(name string) (*jobState, error) {
 				}
 				ar.OK, _ = res["ok"].(bool)
 				ar.Msg, _ = res["msg"].(string)
+				// 保留完整步骤（含 ok/msg/detail），推送要按结构化样式渲染；
+				// ar.Steps 是给面板/日志看的单行文本，两者并存。
 				if steps, ok := res["steps"].([]map[string]any); ok {
+					ar.StepDetails = steps
 					for _, st := range steps {
 						nm, _ := st["name"].(string)
 						sm, _ := st["msg"].(string)
@@ -1809,7 +1701,14 @@ func (s *Server) startBatchJob(name string) (*jobState, error) {
 			// 2026-11-23：每个账号跑完后现查积分写缓存（显式更新时机）。
 			// keepalive 不产积分，跳过。
 			if name != "keepalive" {
-				refreshAccountBeans(acc.ID)
+				if pts, ok := refreshAccountBeans(acc.ID); ok {
+					ar.PointsAfter = pts
+				}
+			}
+			if ar.PointsAfter == 0 {
+				if e, ok := cachedPointsEntry(acc.ID); ok {
+					ar.PointsAfter = e.Points
+				}
 			}
 
 			// 账号之间留间隔，避免连续请求触发风控。保活很快，间隔小一点。
@@ -3977,11 +3876,16 @@ func RunBatchForCLI(name string) (result map[string]any) {
 	}
 
 	type acctResult struct {
-		ID     string   `json:"id"`
-		Remark string   `json:"remark,omitempty"`
-		OK     bool     `json:"ok"`
-		Msg    string   `json:"msg"`
-		Steps  []string `json:"steps,omitempty"`
+		ID           string           `json:"id"`
+		Remark       string           `json:"remark,omitempty"`
+		Username     string           `json:"username,omitempty"`
+		Phone        string           `json:"phone,omitempty"`
+		OK           bool             `json:"ok"`
+		Msg          string           `json:"msg"`
+		PointsBefore int              `json:"points_before,omitempty"`
+		PointsAfter  int              `json:"points_after,omitempty"`
+		Steps        []string         `json:"steps,omitempty"`
+		StepDetails  []map[string]any `json:"step_details,omitempty"`
 	}
 	results := make([]acctResult, 0, len(list))
 	succeeded := 0
@@ -3993,7 +3897,11 @@ func RunBatchForCLI(name string) (result map[string]any) {
 		}
 		svcLog("[batch-cli] [%d/%d] %s 执行中…", i+1, len(list), label)
 
-		ar := acctResult{ID: acc.ID, Remark: acc.Remark}
+		ar := acctResult{ID: acc.ID, Remark: acc.Remark, Username: acc.Username, Phone: acc.Phone}
+		// 记录执行前积分（供推送「3810 → 3920」）。现查失败留空。
+		if pts, ok := s.beansForNotify(acc.ID); ok {
+			ar.PointsBefore = pts
+		}
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -4056,7 +3964,9 @@ func RunBatchForCLI(name string) (result map[string]any) {
 			}
 			ar.OK, _ = res["ok"].(bool)
 			ar.Msg, _ = res["msg"].(string)
+			// 保留完整步骤（含 detail.need_manual），推送按结构化样式渲染。
 			if steps, ok := res["steps"].([]map[string]any); ok {
+				ar.StepDetails = steps
 				for _, st := range steps {
 					nm, _ := st["name"].(string)
 					sm, _ := st["msg"].(string)
@@ -4080,7 +3990,14 @@ func RunBatchForCLI(name string) (result map[string]any) {
 		// CLI 是独立进程，写进 points_cache.json 后面板进程直接能读到新值。
 		// keepalive 不产积分，跳过。
 		if name != "keepalive" {
-			refreshAccountBeans(acc.ID)
+			if pts, ok := refreshAccountBeans(acc.ID); ok {
+				ar.PointsAfter = pts
+			}
+		}
+		if ar.PointsAfter == 0 {
+			if e, ok := cachedPointsEntry(acc.ID); ok {
+				ar.PointsAfter = e.Points
+			}
 		}
 
 		if i < len(list)-1 {
@@ -4171,6 +4088,10 @@ func (s *Server) runDaily() map[string]any {
 	// 本函数是在 s.withAccount 内部执行的（持有 s.mu），而 autoLogin 也要
 	// 用 withAccount 保存会话 —— sync.Mutex 不可重入，会直接自锁死。
 	// 会话检查已由 startJob 在进入 withAccount 之前完成。
+
+	// 记录执行前积分，供推送显示「3810 → 3920（+110）」。
+	// 现查失败就留空（推送显示 —），不硬编 0。
+	pointsBefore, pointsBeforeOK := s.growPoints()
 
 	// 先读一次成长中心任务状态，已完成的步骤直接跳过。
 	//
@@ -4415,7 +4336,17 @@ func (s *Server) runDaily() map[string]any {
 	}
 
 	svcLog("[daily] 结束，总耗时 %s", time.Since(dStart).Round(time.Second))
-	return summarizeSteps("日常", steps)
+	res := summarizeSteps("日常", steps)
+	// 执行后积分：优先现查，失败回读缓存（缓存里是签到/任务刚写的最新值）。
+	if n, ok := s.growPoints(); ok {
+		res["points_after"] = n
+	} else if e, ok := cachedPointsEntry(config.AccountID()); ok {
+		res["points_after"] = e.Points
+	}
+	if pointsBeforeOK {
+		res["points_before"] = pointsBefore
+	}
+	return res
 }
 
 // runWeekly 一键做所有周常任务。
@@ -4437,6 +4368,9 @@ func (s *Server) runWeekly() map[string]any {
 	// 注意：不要在这里调 ensureAlive/autoLogin（会在 s.mu 内自锁死）。
 	// 会话检查已由 startJob 在进入 withAccount 之前完成。
 	svcLog("[weekly] 开始（账号 %s）", config.AccountID())
+
+	// 记录执行前积分，供推送显示「3810 → 3920（+110）」。
+	pointsBefore, pointsBeforeOK := s.growPoints()
 
 	// 1. 云实验（旧任务「每周实践一个实验」）
 	//
@@ -4753,7 +4687,16 @@ issueStep:
 	}
 
 	svcLog("[weekly] 结束，总耗时 %s", time.Since(wStart).Round(time.Second))
-	return summarizeSteps("周常", steps)
+	res := summarizeSteps("周常", steps)
+	if n, ok := s.growPoints(); ok {
+		res["points_after"] = n
+	} else if e, ok := cachedPointsEntry(config.AccountID()); ok {
+		res["points_after"] = e.Points
+	}
+	if pointsBeforeOK {
+		res["points_before"] = pointsBefore
+	}
+	return res
 }
 
 // aiNativeIssueTemplate 读 AI 云原生实践中心的 Issue 模板。

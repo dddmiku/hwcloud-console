@@ -39,15 +39,6 @@ func resultFailed(result map[string]any) bool {
 	return false
 }
 
-func allBeansKnown(lines []beanLine) bool {
-	for _, line := range lines {
-		if !line.OK {
-			return false
-		}
-	}
-	return true
-}
-
 // NotifyCLIResult waits synchronously; a scheduled per-account invocation is
 // suppressed so the enclosing script can send exactly one batch notification.
 func NotifyCLIResult(name, account string, result map[string]any, elapsed time.Duration) {

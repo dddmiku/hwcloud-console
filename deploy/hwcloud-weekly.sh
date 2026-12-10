@@ -42,11 +42,17 @@ record_result() {
 import json,sys
 try:
     result=json.load(sys.stdin)
-    good=isinstance(result,dict) and result.get("ok") is True and not result.get("error")
+    if not isinstance(result,dict):
+        result={}
 except Exception:
-    good=False
-ok=good and sys.argv[2]=="0"
-print(json.dumps({"id":sys.argv[1],"ok":ok}))
+    result={}
+good = result.get("ok") is True and not result.get("error")
+ok = good and sys.argv[2]=="0"
+# 完整结果透传给 notify：推送需要 steps（任务明细）和积分前后值。
+row = dict(result)
+row["id"] = sys.argv[1]
+row["ok"] = ok
+print(json.dumps(row, ensure_ascii=False))
 sys.exit(0 if ok else 1)
 ' "$acc" "$rc" >> "$batch_results"
 }
@@ -76,7 +82,7 @@ for acc in $(random_accounts); do
         echo "$(date '+%Y-%m-%d %H:%M:%S') 会话无法自动恢复，需要重新登录" \
             > "$d/state/NEED_MANUAL_LOGIN"
         overall=1
-        out='{}'; rc=1; record_result || :
+        out='{"ok":false,"msg":"会话不可用，已跳过","steps":[{"name":"会话","ok":false,"msg":"无法自动恢复，需重新登录"}]}'; rc=1; record_result || :
         rm -f /tmp/kaw.$$
         continue
     fi

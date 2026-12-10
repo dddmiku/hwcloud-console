@@ -111,7 +111,7 @@ func TestNotificationRegression(t *testing.T) {
 		if len(messages) != tc.want {
 			t.Fatalf("%s messages=%d want=%d", tc.name, len(messages), tc.want)
 		}
-		if tc.want > 0 && (!strings.Contains(messages[0].Content, tc.status) || !strings.Contains(messages[0].Content, "—（未知）") || !strings.Contains(messages[0].Content, "fake-a：123") || !strings.Contains(messages[0].Content, "已知部分合计：123") || strings.Contains(messages[0].Content, "99999")) {
+		if tc.want > 0 && (!strings.Contains(messages[0].Content, tc.status) || !strings.Contains(messages[0].Content, "账号：fake-a") || !strings.Contains(messages[0].Content, "积分：— → 123") || !strings.Contains(messages[0].Content, "账号：fake-b") || strings.Contains(messages[0].Content, "99999")) {
 			t.Fatalf("wrong status or stale balance: name=%s status=%q content=%q", tc.name, tc.status, messages[0].Content)
 		}
 	}
@@ -135,7 +135,7 @@ func TestNotificationRegression(t *testing.T) {
 	messages = nil
 	cfg.Events.TaskDone = true
 	s.notifyJobDone(&jobNotify{Name: "daily", Label: "daily", Account: "all", Result: map[string]any{"ok": true}})
-	if len(messages) != 1 || !strings.Contains(messages[0].Content, "合计：200") || !strings.Contains(messages[0].Content, "fake-b：77") {
+	if len(messages) != 1 || !strings.Contains(messages[0].Content, "积分：— → 123") || !strings.Contains(messages[0].Content, "积分：— → 77") {
 		t.Fatal("wrong full sum")
 	}
 	// Explicit all-false events must survive disk loading.
